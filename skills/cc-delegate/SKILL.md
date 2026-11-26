@@ -11,10 +11,10 @@ metadata:
 
 Antigravity owns design, task breakdown, and final acceptance. Local Claude Code implements or reviews within the agreed workspace. Keep trivial edits, Q&A, design, and service queries in Antigravity. Do not replace `/swarm`, `/teamwork`, `/boost`, `/plan`, or `superpowers`.
 
-## Route C workflow
+## Orchestration Discipline (4 Iron Laws)
 
-1. **Contract.** Check `git status`, choose a task slug and a real workspace `cwd` (never `/`), and specify `criteria` (observable acceptance checks), `scope` (allowed relative paths), and `verify` (local shell commands the harness runs independently after Claude). Use `worktree: true` for concurrent edits to the same repo.
-2. **Start.** Use `cc:cc_start` for work expected to exceed two minutes. Its acknowledgement is not a completion signal. Use `cc:cc_run` for quick work or read-only reviews; choose `mode: "auto"` for implementation and `mode: "review"` for read-only review. Actively route to installed `oh-my-claudecode` capabilities when they add leverage instead of bare single-thread prompts:
+1. **Architectural Contract First.** Before delegating, read the repo's `CLAUDE.md` (if present) and existing module layout. Spell out **module boundaries, target file decomposition, size/coupling limits, and code-style constraints** inside `criteria`/`prompt` — not just functional behavior.
+2. **Active OMC Specialist Routing.** Do not default to bare single-thread prompting when specialized `oh-my-claudecode` capabilities fit better:
    - Multi-file independent edits: `omc: "ultrawork"`
    - Feature + unit tests: `omc: "tdd"` or `agent: "oh-my-claudecode:test-engineer"`
    - Bug diagnosis / CI fix: `agent: "oh-my-claudecode:debugger"` or `omc: "fix-ci"`
@@ -22,9 +22,16 @@ Antigravity owns design, task breakdown, and final acceptance. Local Claude Code
    - Deep read-only review (`mode: "review"`): `agent: "oh-my-claudecode:code-reviewer"` or `agent: "oh-my-claudecode:security-reviewer"`
    - Frontend / visual craft: `agent: "oh-my-claudecode:designer"`
    - Omit `omc`/`agent` for tiny single-file fixes. The runner automatically instructs Claude to skip redundant brainstorming/planning/nested-review rituals handled by Antigravity.
+3. **Repo Constitution (`CLAUDE.md`).** In any active project repo, keep a concise `CLAUDE.md` capturing directory boundaries, module conventions, error handling, and verify commands so every delegated agent and OMC subagent obeys the same house rules automatically.
+4. **Dual-Threshold Acceptance.** Passing tests are necessary, not sufficient. Before accepting, inspect `cc:cc_receipt` + `cc:cc_diff` for BOTH (a) functional correctness, exit codes, anti-gaming flags, and `human_interventions` precedence AND (b) structural elegance (no new monoliths, copy-paste bloat, or leaky abstractions). When code works but looks messy, dispatch one targeted `oh-my-claudecode:code-simplifier` pass with the same `verify` commands before final acceptance.
+
+## Route C workflow
+
+1. **Contract.** Check `git status` and repo `CLAUDE.md`, choose a task slug and real workspace `cwd` (never `/`), and specify architectural + functional `criteria`, `scope` (allowed relative paths), and `verify` (independent local shell commands). Use `worktree: true` for concurrent edits to the same repo.
+2. **Start.** Use `cc:cc_start` for work expected to exceed two minutes (its acknowledgement is not completion). Use `cc:cc_run` for quick work or read-only reviews; choose `mode: "auto"` for implementation and `mode: "review"` for read-only review, pairing with the OMC specialist from Law #2.
 3. **Monitor.** Use `cc:cc_status` or 「Claude 监控」 for the current action and watchdog state. The zero-token watchdog detects stalls and repeated tool failures without another model call. Use `cc:cc_stop` to interrupt a run.
 4. **Apply the gate.** The deterministic anti-gaming gate checks the diff and runs each `verify` command independently. Never skip, weaken, comment out, or delete existing tests, or leave stubs. Repairable failures can trigger one automatic `--resume` repair by default (`autoFixMax: 1`); tampering and thrashing escalate without repair. With `autoReview` enabled (the `cc_start` default), a passing or warning implementation diff over 200 changed lines gets a fresh-context, read-only adversarial review.
-5. **Accept.** Collect `cc:cc_receipt` and inspect `cc:cc_diff` against the contract. Check command exit codes and anti-gaming flags; resolve `WARN` findings and escalate `FAIL` or `ESCALATE` with evidence. Neither a green test nor a `PASS` receipt replaces diff review. When `human_intervened` is `true`, the `human_interventions` entries are the user's latest direct adjustments and take precedence over any conflicting earlier acceptance criteria.
+5. **Accept (Dual Threshold).** Collect `cc:cc_receipt` and inspect `cc:cc_diff` against both functional and structural criteria. Check command exit codes and anti-gaming flags; resolve `WARN` findings and escalate `FAIL` or `ESCALATE` with evidence. When `human_intervened` is `true`, the `human_interventions` entries are the user's latest direct adjustments and take precedence over any conflicting earlier acceptance criteria. If passing code is overly monolithic or messy, run one `oh-my-claudecode:code-simplifier` pass before accepting.
 6. **Inspect and steer.** The 「Claude 监控」 dashboard's default `对话流` tab renders the session transcript natively (user prompts, thinking, tool calls, diffs, nested subagents). Its bottom intervention bar posts a follow-up question when idle (`claude --resume` equivalent) or interrupts and corrects a running task; each intervention is persisted in `receipt.json` under `human_interventions`, so acceptance never loses the context. CLI fallback: `claude-agent transcript <task>` and `claude-agent steer <task> [--interrupt] <prompt>`.
 
 ## Boundaries
