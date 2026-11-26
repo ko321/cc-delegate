@@ -1,0 +1,11 @@
+{
+  "cc-delegate-status": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node /Users/bytedance/.gemini/config/plugins/cc-delegate/hooks/session-start.mjs",
+        "timeout": 3
+      }
+    ]
+  }
+}

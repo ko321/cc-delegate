@@ -1,0 +1,1387 @@
+#!/usr/bin/env python3
+"""Lightweight Claude Code delegation runner, watchdog, and live monitor.
+
+Zero third-party dependencies. Inherits user's ~/.claude/settings.json
+(Magpie proxy, model selection, OMC/superpowers plugins) unless explicitly
+overridden via --model or --effort.
+"""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import glob
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import queue
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs, unquote
+import urllib.request
+import webbrowser
+
+RUNS_ROOT = os.path.expanduser("~/.gemini/antigravity/sidecar_data/cc-delegate/runs")
+DIFF_LIMIT = 65536
+ACTIVE_STATUSES = {"running", "waiting_model", "tool_running", "retrying"}
+UI_LOCK_FILE = "/tmp/claude-agent/ui.lock"
+UI_PID_FILE = "/tmp/claude-agent/ui.pid"
+UI_LOG_FILE = "/tmp/claude-agent/ui.log"
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+DASHBOARD_HTML = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "assets", "dashboard.html"))
+
+MODE_TO_PERM = {
+    "code": "acceptEdits",
+    "auto": "auto",
+    "review": "plan",
+}
+
+NOISY_STDERR_PATTERNS = (
+    "[claude-code:unrecognized_model]",
+)
+
+TOOL_ICONS = {
+    "Read": "📖",
+    "Edit": "✏️",
+    "Write": "📝",
+    "MultiEdit": "✏️",
+    "NotebookEdit": "📓",
+    "Bash": "⚡",
+    "Grep": "🔍",
+    "Glob": "📂",
+    "LS": "📁",
+    "Task": "🤖",
+    "Agent": "🤖",
+    "Skill": "🛠️",
+    "WebFetch": "🌐",
+    "WebSearch": "🌐",
+    "TodoWrite": "📋",
+}
+
+
+SECRET_VALUE = re.compile(
+    r"(\b(?:api[_-]?key|token|password|secret)(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?)"
+    r"([A-Za-z0-9._-]{8,})", re.IGNORECASE,
+)
+SECRET_TOKENS = re.compile(
+    r"sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|(Bearer\s+)[A-Za-z0-9._-]{16,}",
+    re.IGNORECASE,
+)
+
+
+def redact_secrets(text: str) -> str:
+    text = SECRET_TOKENS.sub(lambda m: (m[1] or "") + "[REDACTED]", text)
+    return SECRET_VALUE.sub(lambda m: m[1] + "[REDACTED]", text)
+
+
+def sanitize_task_name(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.strip()).strip("-")
+    if cleaned in {".", ".."}:
+        raise ValueError("Task cannot be '.' or '..'")
+    return cleaned or f"task-{time.strftime('%Y%m%d-%H%M%S')}"
+
+
+def requested_task(name) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+", name) or name in {".", ".."}:
+        raise ValueError("Expected a task identifier")
+    return name
+
+
+def fmt_offset(started_at: float, now: float | None = None) -> str:
+    sec = max(0, int((now if now is not None else time.time()) - started_at))
+    return f"+{sec // 60:02d}:{sec % 60:02d}"
+
+
+def truncate(text: str, limit: int = 110) -> str:
+    s = " ".join(redact_secrets(str(text)).split())
+    return s if len(s) <= limit else s[: limit - 3] + "..."
+
+
+def tool_icon(name: str) -> str:
+    if name in TOOL_ICONS:
+        return TOOL_ICONS[name]
+    if name.startswith("mcp__"):
+        return "🧩"
+    return "🔧"
+
+
+def short_path(path_str: str, cwd: str = "") -> str:
+    if not path_str:
+        return ""
+    s = str(path_str)
+    if cwd:
+        prefix = cwd.rstrip(os.sep) + os.sep
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+    return s
+
+
+def summarize_tool_call(name: str, inp: dict, cwd: str = "") -> str:
+    if not isinstance(inp, dict):
+        return f"{tool_icon(name)} {name}"
+    if name in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        target = short_path(inp.get("file_path") or inp.get("notebook_path") or "", cwd)
+        verb = {"Read": "读取", "Edit": "修改", "MultiEdit": "修改", "Write": "新建", "NotebookEdit": "编辑"}.get(name, name)
+        return f"{tool_icon(name)} {verb} {truncate(target, 95)}"
+    if name == "Bash":
+        cmd = inp.get("command") or inp.get("description") or ""
+        return f"{tool_icon(name)} 执行命令: {truncate(cmd, 95)}"
+    if name in ("Grep", "Glob"):
+        pat = inp.get("pattern") or ""
+        path = short_path(inp.get("path") or "", cwd)
+        extra = f" @ {path}" if path else ""
+        return f"{tool_icon(name)} 搜索 '{truncate(pat, 55)}'{truncate(extra, 40)}"
+    if name in ("Task", "Agent"):
+        sub_type = inp.get("subagent_type") or inp.get("role") or ""
+        desc = inp.get("description") or inp.get("prompt") or ""
+        prefix = f"[{sub_type}] " if sub_type else ""
+        return f"{tool_icon(name)} 子代理 {prefix}{truncate(desc, 85)}"
+    if name == "Skill":
+        sk = inp.get("skill") or ""
+        args = inp.get("args") or ""
+        return f"{tool_icon(name)} 加载技能 {sk} {truncate(args, 60)}".strip()
+    if inp:
+        first_k = next(iter(inp))
+        return f"{tool_icon(name)} {name} ({first_k}={truncate(inp[first_k], 70)})"
+    return f"{tool_icon(name)} {name}"
+
+
+def atomic_write_text(path: str, text: str) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as f:
+        tmp = f.name
+        try:
+            f.write(text)
+            f.close()
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+@contextmanager
+def run_lock(run_dir: str):
+    with open(os.path.join(run_dir, "run.lock"), "a", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def load_state(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_events(path: str, since: int = 0) -> list[dict]:
+    events = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and type(event.get("seq")) is int and event["seq"] > since:
+                    events.append(event)
+    except FileNotFoundError:
+        pass
+    return events
+
+
+def last_event_seq(path: str) -> int:
+    # Logs can be large; the writer and stop command only need the last record.
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            end = f.tell()
+            pending = b""
+            while end:
+                start = max(0, end - 8192)
+                f.seek(start)
+                lines = (f.read(end - start) + pending).split(b"\n")
+                pending = lines.pop(0) if start else b""
+                for line in reversed(lines):
+                    try:
+                        seq = json.loads(line).get("seq")
+                    except (ValueError, AttributeError):
+                        continue
+                    if type(seq) is int:
+                        return seq
+                end = start
+    except FileNotFoundError:
+        pass
+    return 0
+
+
+def write_state(path: str, state: dict) -> None:
+    clean = dict(state)
+    for key in ("last_action", "final_summary"):
+        if isinstance(clean.get(key), str):
+            clean[key] = redact_secrets(clean[key])
+    atomic_write_text(path, json.dumps(clean, ensure_ascii=False, indent=2))
+
+
+def append_event(path: str, state: dict, seq: int, kind: str, summary: str,
+                 detail: str = "", level: str = "info", subagent: bool = False) -> dict:
+    now = time.time()
+    entry = {
+        "seq": seq,
+        "ts": now,
+        "offset": fmt_offset(state.get("started_at") or now, now),
+        "turn": state.get("turns", 0),
+        "kind": kind,
+        "level": level,
+        "subagent": subagent,
+        "summary": redact_secrets(str(summary)),
+        "detail": redact_secrets(str(detail)),
+    }
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def git_output(cwd: str, *args: str) -> str:
+    try:
+        with subprocess.Popen(["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            data = bytearray()
+            deadline = time.monotonic() + 5
+            try:
+                while len(data) < DIFF_LIMIT:
+                    ready, _, _ = select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))
+                    if not ready:
+                        return ""
+                    chunk = os.read(proc.stdout.fileno(), min(8192, DIFF_LIMIT - len(data)))
+                    if not chunk:
+                        if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                            return ""
+                        break
+                    data.extend(chunk)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        # Preserve valid UTF-8 without letting replacement characters exceed the byte cap.
+        return data.decode("utf-8", errors="replace").encode("utf-8")[:DIFF_LIMIT].decode("utf-8", errors="ignore")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def collect_git_summary(cwd: str) -> tuple[str, str]:
+    return (
+        git_output(cwd, "status", "--short").rstrip(),
+        git_output(cwd, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat").strip(),
+    )
+
+
+def collect_git_diff(cwd: str) -> str:
+    return git_output(cwd, "diff", "--no-ext-diff", "--no-textconv", "--no-color")
+
+
+def task_diff(run_dir: str, state: dict, save: bool = False) -> dict:
+    patch_path = os.path.join(run_dir, "diff.patch")
+    patch = ""
+    status = state.get("git_status") or ""
+    stat = state.get("git_diff_stat") or ""
+    try:
+        with open(patch_path, "rb") as f:
+            patch = f.read(DIFF_LIMIT).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        pass
+    cwd = state.get("cwd")
+    if not patch and isinstance(cwd, str) and os.path.isdir(cwd):
+        status, stat = collect_git_summary(cwd)
+        patch = collect_git_diff(cwd)
+        if save:
+            atomic_write_text(patch_path, patch)
+    return {"git_status": status, "git_diff_stat": stat, "git_diff": patch}
+
+
+class StreamMonitor:
+    """Stateful parser + watchdog state manager for a single claude-agent run."""
+
+    def __init__(self, state_dict: dict, events_path: str, state_path: str, quiet_text: bool = False):
+        self.state = state_dict
+        self.events_path = events_path
+        self.state_path = state_path
+        self.quiet_text = quiet_text
+        self.run_dir = os.path.dirname(state_path)
+        self.seq = last_event_seq(events_path)
+        self.text_buf = ""
+        self.seen_tool_ids: set[str] = set()
+        self.active_block_tools: dict[int, tuple[str, str]] = {}
+        self.last_terminal_out = time.time()
+
+    def cancelled(self) -> bool:
+        # Writers check under the run lock so a stale process cannot resurrect
+        # a stopped run or interfere with a new invocation of the task.
+        stored = load_state(self.state_path)
+        return bool(stored) and (
+            stored.get("status") == "stopped" or stored.get("started_at") != self.state["started_at"]
+        )
+
+    def write_state(self) -> None:
+        self.state["updated_at"] = time.time()
+        write_state(self.state_path, self.state)
+
+    def save_state(self) -> bool:
+        with run_lock(self.run_dir):
+            if self.cancelled():
+                return False
+            self.write_state()
+            return True
+
+    def emit(self, kind: str, summary: str, detail: str = "", level: str = "info",
+             subagent: bool = False, print_line: bool = True) -> None:
+        with run_lock(self.run_dir):
+            if self.cancelled():
+                return
+            self.seq += 1
+            entry = append_event(self.events_path, self.state, self.seq, kind, summary, detail, level, subagent)
+        if print_line:
+            sub_tag = " [sub]" if subagent else ""
+            print(f"[{entry['offset']}]{sub_tag} {entry['summary']}", flush=True)
+            self.last_terminal_out = entry["ts"]
+
+    def flush_text(self, subagent: bool = False, force: bool = False) -> None:
+        if not self.text_buf:
+            return
+        # Keep incomplete lines until the next delta/block end so a secret
+        # split across stream chunks can still be recognized.
+        if force:
+            text_chunk, self.text_buf = self.text_buf, ""
+        else:
+            text_chunk, newline, self.text_buf = self.text_buf.rpartition("\n")
+            if not newline:
+                return
+        text_chunk = redact_secrets(text_chunk.strip())
+        if text_chunk:
+            self.emit(
+                "text",
+                f"💬 {truncate(text_chunk, 120)}",
+                detail=text_chunk if len(text_chunk) > 120 else "",
+                subagent=subagent,
+                print_line=not self.quiet_text,
+            )
+
+    def touch_substantive(self, now: float) -> None:
+        self.state["last_substantive_at"] = now
+
+    def process_line(self, raw_line: str) -> None:
+        line = raw_line.strip()
+        if not line:
+            return
+        now = time.time()
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            # Non-JSON line on stdout (ignore known diagnostics, log others safely)
+            if any(p in line for p in NOISY_STDERR_PATTERNS):
+                return
+            self.emit("raw", f"ℹ️ {truncate(line, 120)}", detail=line, level="info")
+            return
+
+        if not isinstance(obj, dict):
+            return
+
+        typ = obj.get("type")
+        subagent = obj.get("parent_tool_use_id") is not None
+
+        sid = obj.get("session_id")
+        if sid and sid != self.state.get("session_id") and (
+            not self.state.get("session_id") or typ == "result" or (typ == "system" and obj.get("subtype") == "init")
+        ):
+            with run_lock(self.run_dir):
+                if not self.cancelled():
+                    self.state["session_id"] = sid
+                    atomic_write_text(os.path.join(self.run_dir, "last_session_id"), sid)
+                    self.write_state()
+
+        if typ == "system":
+            subtype = obj.get("subtype")
+            if subtype == "init":
+                if obj.get("model"):
+                    self.state["model"] = obj["model"]
+                self.touch_substantive(now)
+                self.emit(
+                    "init",
+                    f"🚀 Session ready | model={self.state.get('model') or 'default'} | sid={self.state.get('session_id') or '-'}",
+                )
+            elif subtype == "hook_response" and obj.get("outcome") == "error":
+                self.emit(
+                    "hook",
+                    f"⚠️ Hook error: {obj.get('hook_name', '')}",
+                    detail=obj.get("stderr") or obj.get("output") or "",
+                    level="warn",
+                )
+            return
+
+        if typ == "stream_event":
+            ev = obj.get("event") or {}
+            ev_type = ev.get("type")
+            if ev_type == "ping":
+                # CRITICAL: Magpie/proxy emits pings while stalled; do NOT reset last_substantive_at!
+                self.state["ping_count"] = self.state.get("ping_count", 0) + 1
+                self.state["last_ping_at"] = now
+                return
+
+            self.touch_substantive(now)
+            if ev_type == "message_start":
+                if not subagent:
+                    self.state["turns"] = self.state.get("turns", 0) + 1
+                self.state["status"] = "tool_running" if self.state.get("in_flight_tools") else "waiting_model"
+                msg = ev.get("message") or {}
+                if msg.get("model") and not self.state.get("model"):
+                    self.state["model"] = msg["model"]
+            elif ev_type == "content_block_start":
+                blk = ev.get("content_block") or {}
+                idx = ev.get("index")
+                if blk.get("type") == "tool_use":
+                    tid = blk.get("id") or f"idx-{idx}"
+                    tname = blk.get("name") or "tool"
+                    if idx is not None:
+                        self.active_block_tools[idx] = (tid, tname)
+                    self.state.setdefault("in_flight_tools", {})[tid] = tname
+                    self.state["status"] = "tool_running"
+                    self.state["last_action"] = f"正在调用 {tname}..."
+            elif ev_type == "content_block_delta":
+                delta = ev.get("delta") or {}
+                dtype = delta.get("type")
+                if dtype == "text_delta":
+                    self.text_buf += delta.get("text") or ""
+                    self.flush_text(subagent=subagent, force=False)
+                elif dtype == "thinking_delta":
+                    self.state["last_action"] = "模型思考中..."
+            elif ev_type == "content_block_stop":
+                self.flush_text(subagent=subagent, force=True)
+            return
+
+        if typ == "assistant":
+            self.touch_substantive(now)
+            self.flush_text(subagent=subagent, force=True)
+            msg = obj.get("message") or {}
+            if msg.get("model") and not self.state.get("model"):
+                self.state["model"] = msg["model"]
+            for blk in msg.get("content") or []:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "tool_use":
+                    tid = blk.get("id") or ""
+                    tname = blk.get("name") or "tool"
+                    tinp = blk.get("input") or {}
+                    if tid:
+                        self.state.setdefault("in_flight_tools", {})[tid] = tname
+                    self.state["status"] = "tool_running"
+                    summary = summarize_tool_call(tname, tinp, self.state.get("cwd") or "")
+                    self.state["last_action"] = summary
+                    if tid not in self.seen_tool_ids:
+                        if tid:
+                            self.seen_tool_ids.add(tid)
+                        detail = redact_secrets(json.dumps(tinp, ensure_ascii=False, indent=2)) if tinp else ""
+                        self.emit("tool_use", summary, detail=detail, subagent=subagent)
+            return
+
+        if typ == "user":
+            self.touch_substantive(now)
+            msg = obj.get("message") or {}
+            for blk in msg.get("content") or []:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "tool_result":
+                    tuid = blk.get("tool_use_id") or ""
+                    tname = self.state.get("in_flight_tools", {}).pop(tuid, "tool")
+                    is_err = bool(blk.get("is_error"))
+                    content = blk.get("content")
+                    if isinstance(content, list):
+                        txt = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+                    else:
+                        txt = str(content or "")
+                    txt = redact_secrets(txt)
+                    if is_err:
+                        self.emit(
+                            "tool_result",
+                            f"❌ {tname} failed: {truncate(txt, 100)}",
+                            detail=txt[:2000],
+                            level="error",
+                            subagent=subagent,
+                        )
+                    else:
+                        self.emit(
+                            "tool_result",
+                            f"✓ {tname} completed",
+                            detail=txt[:1200] if len(txt) > 80 else "",
+                            subagent=subagent,
+                            print_line=False,
+                        )
+            self.state["status"] = "tool_running" if self.state.get("in_flight_tools") else "waiting_model"
+            return
+
+        if typ == "result":
+            self.touch_substantive(now)
+            self.flush_text(subagent=subagent, force=True)
+            self.state["in_flight_tools"] = {}
+            if obj.get("total_cost_usd") is not None:
+                self.state["cost_usd"] = obj["total_cost_usd"]
+            if obj.get("usage") is not None:
+                self.state["usage"] = obj["usage"]
+            if obj.get("num_turns") is not None:
+                self.state["turns"] = obj["num_turns"]
+            res_text = redact_secrets(obj.get("result") or "")
+            self.state["final_summary"] = res_text
+            subtype = obj.get("subtype") or "done"
+            is_err = bool(obj.get("is_error"))
+            level = "error" if is_err else "info"
+            icon = "❌" if is_err else "✅"
+            self.state["last_action"] = "执行出错" if is_err else "任务已完成"
+            self.emit(
+                "result",
+                f"{icon} Result ({subtype}) | turns={self.state.get('turns', 0)}",
+                detail=res_text,
+                level=level,
+            )
+
+
+def kill_process_group(proc: subprocess.Popen) -> None:
+    # The child was started with start_new_session=True. Keep it unreaped
+    # during termination so its PID cannot be reused for a different group.
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return
+
+    deadline = time.monotonic() + 2
+    try:
+        while time.monotonic() < deadline:
+            os.killpg(pgid, 0)
+            time.sleep(0.05)
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def check_claude_liveness(pid: int | None, cwd: str, session_id: str, recent_secs: int = 120) -> tuple[bool, str]:
+    """Probe whether Claude Code is still actively working before declaring a stall."""
+    if pid and is_pid_alive(pid):
+        try:
+            res = subprocess.run(
+                ["pgrep", "-P", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return True, "检测到子进程仍在运行"
+        except Exception:
+            pass
+    if session_id:
+        now = time.time()
+        pattern = os.path.expanduser(f"~/.claude/projects/*/{session_id}.jsonl")
+        for path in glob.glob(pattern):
+            try:
+                age = now - os.path.getmtime(path)
+                if age <= recent_secs:
+                    return True, f"会话记录 {int(age)}s 前有更新"
+            except OSError:
+                pass
+    return False, ""
+
+
+def build_prompt(raw_prompt: str, mode: str, omc: str | None) -> str:
+    parts = []
+    if omc:
+        directive = omc.strip()
+        if not directive.startswith("/"):
+            directive = f"/oh-my-claudecode:{directive}"
+        parts.append(f"Use {directive} workflow for this task.")
+    if mode in ("code", "auto"):
+        parts.append(
+            "[Delegated Execution Mode] Execute this scoped task autonomously inside the workspace, "
+            "run relevant tests/checks, and report concrete file changes and test results without stalling on interactive questions."
+        )
+    elif mode == "review":
+        parts.append(
+            "[Read-Only Review Mode] Inspect the codebase/diff carefully without modifying files and report concrete findings with file paths and line numbers."
+        )
+    parts.append(raw_prompt.strip())
+    return "\n\n".join(parts)
+
+
+def run_once(cmd: list[str], prompt_text: str, cwd: str, monitor: StreamMonitor,
+             idle_timeout: int, tool_timeout: int, max_time: int, heartbeat: int) -> tuple[int, str]:
+    """Run Claude once and return its exit code and watchdog outcome."""
+    attempt_start = time.time()
+    monitor.touch_substantive(attempt_start)
+    monitor.last_terminal_out = attempt_start
+
+    with run_lock(monitor.run_dir):
+        if monitor.cancelled():
+            return 130, "stopped"
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
+        )
+        monitor.state["pid"] = proc.pid
+        monitor.write_state()
+
+    def send_prompt() -> None:
+        try:
+            with proc.stdin:
+                proc.stdin.write(prompt_text)
+        except OSError:
+            pass
+
+    threading.Thread(target=send_prompt, daemon=True).start()
+
+    q: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+    def reader(stream, tag: str) -> None:
+        try:
+            with stream:
+                for line in stream:
+                    q.put((tag, line))
+        finally:
+            q.put((tag, None))
+
+    t_out = threading.Thread(target=reader, args=(proc.stdout, "out"), daemon=True)
+    t_err = threading.Thread(target=reader, args=(proc.stderr, "err"), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    closed_streams = 0
+    last_state_save = time.time()
+    outcome = "ok"
+
+    while True:
+        try:
+            tag, line = q.get(timeout=1.0)
+        except queue.Empty:
+            line = None
+            tag = ""
+
+        now = time.time()
+        if line is None and tag:
+            closed_streams += 1
+        elif line is not None:
+            if tag == "out":
+                monitor.process_line(line)
+            else:
+                s = line.strip()
+                if s and not any(p in s for p in NOISY_STDERR_PATTERNS):
+                    monitor.emit("stderr", f"⚠️ {truncate(s, 110)}", detail=s, level="warn")
+
+        if monitor.cancelled():
+            kill_process_group(proc)
+            outcome = "stopped"
+            break
+        if closed_streams == 2 and proc.poll() is not None:
+            break
+
+        # Check watchdogs
+        total_elapsed = now - attempt_start
+        if max_time > 0 and total_elapsed > max_time:
+            monitor.emit(
+                "timeout",
+                f"⏱️ [TIMEOUT] Reached max-time {max_time}s; terminating process group",
+                level="error",
+            )
+            kill_process_group(proc)
+            outcome = "max_time"
+            break
+
+        in_flight = monitor.state.get("in_flight_tools") or {}
+        thresh = tool_timeout if in_flight else idle_timeout
+        idle_secs = now - monitor.state.get("last_substantive_at", attempt_start)
+        if idle_secs > thresh:
+            alive, alive_reason = check_claude_liveness(
+                proc.pid, cwd, monitor.state.get("session_id") or "", min(thresh, 180)
+            )
+            if alive:
+                monitor.touch_substantive(now)
+                monitor.state["last_action"] = f"Claude 仍在执行中（{alive_reason}）"
+                monitor.emit(
+                    "heartbeat",
+                    f"💓 Alive | Claude 仍在执行中（{alive_reason}），延长等待",
+                    print_line=True,
+                )
+            else:
+                pings = monitor.state.get("ping_count", 0)
+                reason = f"tool={list(in_flight.values())}" if in_flight else f"model idle ({pings} pings)"
+                monitor.emit(
+                    "stalled",
+                    f"⚠️ [STALLED] No substantive progress for {int(idle_secs)}s > {thresh}s ({reason})",
+                    level="error",
+                )
+                kill_process_group(proc)
+                outcome = "stalled"
+                break
+
+        if now - monitor.last_terminal_out >= heartbeat:
+            wait_desc = (
+                f"tool:{next(iter(in_flight.values()))}"
+                if in_flight
+                else f"model ({monitor.state.get('ping_count', 0)} pings)"
+            )
+            monitor.emit(
+                "heartbeat",
+                f"💓 Alive | waiting on {wait_desc} | idle {int(idle_secs)}s/{thresh}s",
+                print_line=True,
+            )
+
+        if now - last_state_save >= 2.0:
+            monitor.save_state()
+            last_state_save = now
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    monitor.flush_text(force=True)
+    rc = proc.wait()
+    monitor.state["pid"] = None
+    with run_lock(monitor.run_dir):
+        if monitor.cancelled():
+            stored = load_state(monitor.state_path)
+            if stored.get("started_at") == monitor.state["started_at"]:
+                stored["pid"] = None
+                write_state(monitor.state_path, stored)
+            return 130, "stopped"
+        monitor.write_state()
+    if outcome == "ok" and rc != 0:
+        outcome = "failed"
+    return rc, outcome
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cwd = os.path.abspath(args.cwd)
+    if not os.path.isdir(cwd):
+        print(f"Error: --cwd does not exist: {cwd}", file=sys.stderr)
+        return 2
+
+    if args.prompt_file:
+        with open(args.prompt_file, encoding="utf-8") as f:
+            raw_prompt = f.read()
+    elif args.prompt == "-" or (args.prompt is None and not sys.stdin.isatty()):
+        raw_prompt = sys.stdin.read()
+    elif args.prompt:
+        raw_prompt = args.prompt
+    else:
+        print("Error: provide a prompt, --prompt-file, or stdin", file=sys.stderr)
+        return 2
+
+    task = args.task or sanitize_task_name("")
+    run_dir = os.path.join(RUNS_ROOT, task)
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    state_path = os.path.join(run_dir, "state.json")
+    events_path = os.path.join(run_dir, "events.jsonl")
+    sid_path = os.path.join(run_dir, "last_session_id")
+
+    perm_mode = "dontAsk" if args.dont_ask else MODE_TO_PERM[args.mode]
+    now = time.time()
+    state_dict = {
+        "task": task,
+        "status": "running",
+        "mode": args.mode,
+        "permission_mode": perm_mode,
+        "cwd": cwd,
+        "model": args.model or "",
+        "session_id": "",
+        "started_at": now,
+        "updated_at": now,
+        "last_substantive_at": now,
+        "last_ping_at": None,
+        "ping_count": 0,
+        "idle_timeout": args.idle_timeout,
+        "tool_timeout": args.tool_timeout,
+        "max_time": args.max_time,
+        "turns": 0,
+        "retries_used": 0,
+        "in_flight_tools": {},
+        "last_action": "正在启动...",
+        "cost_usd": None,
+        "usage": None,
+        "exit_code": None,
+        "git_status": "",
+        "git_diff_stat": "",
+        "final_summary": "",
+        "pid": None,
+        "runner_pid": os.getpid(),
+    }
+
+    patch_path = os.path.join(run_dir, "diff.patch")
+    with run_lock(run_dir):
+        prior = load_state(state_path)
+        if prior.get("status") in ACTIVE_STATUSES and any(is_pid_alive(prior.get(key)) for key in ("runner_pid", "pid")):
+            print(f"Error: task is already active: {task}", file=sys.stderr)
+            return 1
+        resume_sid: str | None = None
+        if args.resume is not None and not args.new:
+            if args.resume == "__AUTO__":
+                if os.path.exists(sid_path):
+                    with open(sid_path, encoding="utf-8") as f:
+                        resume_sid = f.read().strip() or None
+            else:
+                resume_sid = args.resume.strip() or None
+        state_dict["session_id"] = resume_sid or ""
+        # Keep the previous run's artifacts when reusing a task name.
+        suffix = time.time_ns()
+        paths = (patch_path,) if resume_sid else (events_path, patch_path)
+        for path in paths:
+            if os.path.isfile(path):
+                os.rename(path, f"{path}.{suffix}")
+        if resume_sid:
+            atomic_write_text(sid_path, resume_sid)
+        monitor = StreamMonitor(state_dict, events_path, state_path, quiet_text=args.quiet_text)
+        monitor.write_state()
+
+    model_disp = args.model or "inherit (~/.claude/settings.json)"
+    ui_line = f"claude-agent ui --port {args.ui_port}"
+    if not args.no_ui:
+        ui_ok, ui_url = ensure_ui_running(args.ui_port)
+        ui_line = f"{ui_url} (active)" if ui_ok else f"{ui_url} (unavailable; run: claude-agent ui)"
+    max_disp = "unlimited" if args.max_time <= 0 else f"{args.max_time}s"
+    print(f"┌─ claude-agent [{task}] ──────────────────────────────────────────")
+    print(f"│ cwd: {cwd} | mode: {args.mode} ({perm_mode}) | model: {model_disp}")
+    print(f"│ watchdog: idle={args.idle_timeout}s | tool={args.tool_timeout}s | max={max_disp} | retries={args.retries}")
+    if resume_sid:
+        print(f"│ resuming session: {resume_sid}")
+    print(f"│ live dashboard: {ui_line} | tail: claude-agent tail {task} -f")
+    print("└──────────────────────────────────────────────────────────────────────", flush=True)
+
+    full_prompt = build_prompt(raw_prompt, args.mode, args.omc)
+
+    def build_cmd(cur_resume: str | None) -> list[str]:
+        cmd = [
+            "claude", "-p",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--forward-subagent-text",
+            "--permission-mode", perm_mode,
+        ]
+        if cur_resume:
+            cmd.extend(["--resume", cur_resume])
+        if args.worktree is not None:
+            if args.worktree:
+                cmd.extend(["--worktree", args.worktree])
+            else:
+                cmd.append("--worktree")
+        if args.agent:
+            cmd.extend(["--agent", args.agent])
+        if args.allowed_tools:
+            cmd.extend(["--allowedTools", args.allowed_tools])
+        # ONLY forward --model / --effort if explicitly specified by caller!
+        if args.model:
+            cmd.extend(["--model", args.model])
+        if args.effort:
+            cmd.extend(["--effort", args.effort])
+        return cmd
+
+    attempt = 0
+    cur_resume = resume_sid
+    cur_prompt = full_prompt
+    final_rc = 0
+    final_outcome = "ok"
+
+    while True:
+        rc, outcome = run_once(
+            build_cmd(cur_resume),
+            cur_prompt,
+            cwd,
+            monitor,
+            args.idle_timeout,
+            args.tool_timeout,
+            args.max_time,
+            args.heartbeat,
+        )
+        if outcome == "stalled" and attempt < args.retries and monitor.state.get("session_id"):
+            attempt += 1
+            monitor.state["retries_used"] = attempt
+            monitor.state["status"] = "retrying"
+            monitor.state["in_flight_tools"] = {}
+            if not monitor.save_state():
+                final_outcome = "stopped"
+                break
+            cur_resume = monitor.state["session_id"]
+            cur_prompt = (
+                "Previous request stalled/timed out. Inspect current workspace and git status, "
+                "and continue seamlessly from where you left off to complete the remaining task."
+            )
+            monitor.emit(
+                "retry",
+                f"🔄 Auto-resuming stalled session ({attempt}/{args.retries}): {cur_resume}",
+                level="warn",
+            )
+            continue
+
+        final_rc = rc
+        final_outcome = outcome
+        break
+
+    git_st, git_df = collect_git_summary(cwd)
+    patch = collect_git_diff(cwd)
+    monitor.state["git_status"] = git_st
+    monitor.state["git_diff_stat"] = git_df
+
+    if final_outcome == "ok":
+        monitor.state["status"] = "done"
+        exit_code = 0
+    elif final_outcome == "stalled":
+        monitor.state["status"] = "stalled"
+        exit_code = 124
+    elif final_outcome == "max_time":
+        monitor.state["status"] = "timeout"
+        exit_code = 125
+    elif final_outcome == "stopped":
+        monitor.state["status"] = "stopped"
+        exit_code = 130
+    else:
+        monitor.state["status"] = "failed"
+        exit_code = final_rc or 1
+
+    monitor.state["exit_code"] = exit_code
+    with run_lock(run_dir):
+        stored = load_state(state_path)
+        if stored.get("started_at") != monitor.state["started_at"]:
+            return 130
+        atomic_write_text(patch_path, patch)
+        if stored.get("status") == "stopped":
+            monitor.state.update(status="stopped", in_flight_tools={})
+            exit_code = monitor.state["exit_code"] = 130
+        monitor.write_state()
+
+    dur = fmt_offset(monitor.state["started_at"])
+    cost_str = f"${monitor.state['cost_usd']:.4f}" if monitor.state.get("cost_usd") is not None else "-"
+    print("\n┌─ Run Summary ────────────────────────────────────────────────────────")
+    print(f"│ Task: {task} | Status: {monitor.state['status']} | Duration: {dur.lstrip('+')}")
+    print(f"│ Model: {monitor.state.get('model') or '-'} | Turns: {monitor.state.get('turns', 0)} | Retries: {monitor.state.get('retries_used', 0)} | Cost: {cost_str}")
+    print(f"│ Session ID: {monitor.state.get('session_id') or '-'}")
+    if git_st:
+        print("│ Git Status:")
+        for gl in git_st.splitlines()[:12]:
+            print(f"│   {gl}")
+    if git_df:
+        print("│ Git Diff Stat:")
+        for dl in git_df.splitlines()[:12]:
+            print(f"│   {dl}")
+    print("└──────────────────────────────────────────────────────────────────────", flush=True)
+
+    return exit_code
+
+
+def load_all_runs() -> list[dict]:
+    runs = []
+    if not os.path.isdir(RUNS_ROOT):
+        return runs
+    for name in os.listdir(RUNS_ROOT):
+        st_file = os.path.join(RUNS_ROOT, name, "state.json")
+        data = load_state(st_file)
+        if not data:
+            continue
+        if data.get("status") in ACTIVE_STATUSES and not any(
+            is_pid_alive(data.get(key)) for key in ("pid", "runner_pid")
+        ):
+            data["status"] = "unknown"
+        runs.append(data)
+    runs.sort(key=lambda r: r.get("updated_at") or r.get("started_at") or 0, reverse=True)
+    return runs
+
+
+def cmd_status(_: argparse.Namespace) -> int:
+    runs = load_all_runs()
+    if not runs:
+        print("No claude-agent runs found.")
+        return 0
+    print(f"{'TASK':24} {'STATUS':13} {'MODE':8} {'TURNS':5} {'PINGS':5} {'SESSION_ID':36} {'MODEL'}")
+    print("-" * 115)
+    for r in runs:
+        print(
+            f"{(r.get('task') or '')[:24]:24} "
+            f"{(r.get('status') or '')[:13]:13} "
+            f"{(r.get('mode') or '')[:8]:8} "
+            f"{str(r.get('turns', 0)):5} "
+            f"{str(r.get('ping_count', 0)):5} "
+            f"{(r.get('session_id') or '-')[:36]:36} "
+            f"{r.get('model') or 'default'}"
+        )
+    return 0
+
+
+def cmd_tail(args: argparse.Namespace) -> int:
+    task = args.task
+    ev_path = os.path.join(RUNS_ROOT, task, "events.jsonl")
+    if not os.path.isfile(ev_path):
+        print(f"No events found for task: {task}", file=sys.stderr)
+        return 1
+
+    def print_entry(line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        try:
+            e = json.loads(line)
+            sub = " [sub]" if e.get("subagent") else ""
+            print(f"[{e.get('offset', '+00:00')}]{sub} {e.get('summary', '')}", flush=True)
+        except Exception:
+            print(line, flush=True)
+
+    with open(ev_path, encoding="utf-8") as f:
+        for line in f:
+            print_entry(line)
+        if args.follow:
+            try:
+                while True:
+                    line = f.readline()
+                    if line:
+                        print_entry(line)
+                    else:
+                        time.sleep(0.4)
+            except KeyboardInterrupt:
+                return 0
+    return 0
+
+
+def stop_task(task: str) -> dict:
+    run_dir = os.path.join(RUNS_ROOT, task)
+    state_path = os.path.join(run_dir, "state.json")
+    if not os.path.isdir(run_dir):
+        raise FileNotFoundError(task)
+    with run_lock(run_dir):
+        state = load_state(state_path)
+        if not state:
+            raise FileNotFoundError(task)
+        if state.get("status") != "stopped":
+            events_path = os.path.join(run_dir, "events.jsonl")
+            state.update(status="stopped", updated_at=time.time(), in_flight_tools={}, exit_code=130)
+            write_state(state_path, state)
+            append_event(events_path, state, last_event_seq(events_path) + 1, "stopped", "⏹ Task stopped")
+
+    # Never signal a PID from disk. The owning runner observes the stop state
+    # and terminates its own child, then clears the published PID.
+    deadline = time.monotonic() + 4
+    while state.get("pid") and is_pid_alive(state.get("runner_pid")) and time.monotonic() < deadline:
+        time.sleep(0.05)
+        current = load_state(state_path)
+        if current.get("started_at") != state.get("started_at"):
+            break
+        state = current
+    return {"ok": True, "task": task, "status": "stopped"}
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    try:
+        stop_task(args.task)
+    except FileNotFoundError:
+        print(f"No run found for task: {args.task}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Unable to stop {args.task}: {exc}", file=sys.stderr)
+        return 1
+    print(f"Stopped task: {args.task}")
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    run_dir = os.path.join(RUNS_ROOT, args.task)
+    state = load_state(os.path.join(run_dir, "state.json"))
+    if not state:
+        print(f"No run found for task: {args.task}", file=sys.stderr)
+        return 1
+    try:
+        diff = task_diff(run_dir, state, save=True)
+    except OSError as exc:
+        print(f"Unable to read diff for {args.task}: {exc}", file=sys.stderr)
+        return 1
+    print("\n\n".join(part.rstrip("\n") for part in diff.values() if part) or "(no git changes)")
+    return 0
+
+
+def make_handler():
+    class DashboardHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) != 1 or not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", hosts[0], re.IGNORECASE):
+                self.send_error(403, "Loopback Host required")
+                return False
+            return True
+
+        def send_body(self, code: int, content_type: str, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_json(self, code: int, payload) -> None:
+            self.send_body(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        def do_GET(self) -> None:
+            path, _, query = self.path.partition("?")
+            if path in ("/", "/index.html"):
+                try:
+                    with open(DASHBOARD_HTML, "rb") as f:
+                        self.send_body(200, "text/html; charset=utf-8", f.read())
+                except FileNotFoundError:
+                    self.send_error(404, "dashboard.html not found")
+                return
+            if path == "/preload.js":
+                self.send_body(200, "text/javascript; charset=utf-8", b"// Standalone dashboard: no sidecar bridge.\n")
+                return
+            if path == "/api/runs":
+                self.send_json(200, load_all_runs())
+                return
+
+            legacy = re.fullmatch(r"/api/runs/([^/]+)/events", path)
+            if path not in ("/api/events", "/api/diff") and not legacy:
+                self.send_error(404, "Not found")
+                return
+            params = parse_qs(query)
+            try:
+                task = sanitize_task_name(unquote(legacy[1])) if legacy else requested_task(params.get("task", [None])[0])
+                since = int(params.get("since", ["0"])[0]) if path != "/api/diff" else 0
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+                return
+            run_dir = os.path.join(RUNS_ROOT, task)
+            if path == "/api/diff":
+                state = load_state(os.path.join(run_dir, "state.json"))
+                if not state:
+                    self.send_json(404, {"error": "Run not found"})
+                    return
+                self.send_json(200, task_diff(run_dir, state))
+            else:
+                self.send_json(200, read_events(os.path.join(run_dir, "events.jsonl"), since))
+
+        def do_POST(self) -> None:
+            if self.path.partition("?")[0] != "/api/stop":
+                self.send_error(404, "Not found")
+                return
+            # Require JSON to keep cross-origin form submissions from stopping a run.
+            if self.headers.get_content_type() != "application/json":
+                self.send_json(415, {"error": "Expected application/json"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4096:
+                    raise ValueError("Invalid request size")
+                payload = json.loads(self.rfile.read(length))
+                task = requested_task(payload.get("task") if isinstance(payload, dict) else None)
+            except (ValueError, RecursionError) as exc:
+                self.send_json(400, {"error": str(exc)})
+                return
+            try:
+                self.send_json(200, stop_task(task))
+            except FileNotFoundError:
+                self.send_json(404, {"error": "Run not found"})
+            except OSError:
+                self.send_json(500, {"error": "Unable to stop run"})
+
+    return DashboardHandler
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def ui_pid_file_for_port(port: int) -> str:
+    return UI_PID_FILE if port == 8765 else f"/tmp/claude-agent/ui-{port}.pid"
+
+
+def is_ui_healthy(port: int) -> bool:
+    url = f"http://127.0.0.1:{port}/api/runs"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=0.4) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def ensure_ui_running(port: int = 8765) -> tuple[bool, str]:
+    url = f"http://127.0.0.1:{port}"
+    if is_ui_healthy(port):
+        return True, url
+    os.makedirs(os.path.dirname(UI_LOCK_FILE), exist_ok=True)
+    try:
+        with open(UI_LOCK_FILE, "w", encoding="utf-8") as lockf:
+            fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            if is_ui_healthy(port):
+                return True, url
+            log_fh = open(UI_LOG_FILE, "a", encoding="utf-8")
+            try:
+                subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__), "ui", "--port", str(port), "--no-open"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log_fh,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            finally:
+                log_fh.close()
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if is_ui_healthy(port):
+                    return True, url
+                time.sleep(0.1)
+    except Exception:
+        return False, url
+    return is_ui_healthy(port), url
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    pid_file = ui_pid_file_for_port(args.port)
+    os.makedirs(os.path.dirname(pid_file), exist_ok=True)
+    server = ReusableThreadingHTTPServer(("127.0.0.1", args.port), make_handler())
+    with open(pid_file, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"Claude Agent Live Monitor running at: {url}", flush=True)
+    if not args.no_open:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        try:
+            if os.path.isfile(pid_file) and open(pid_file, encoding="utf-8").read().strip() == str(os.getpid()):
+                os.remove(pid_file)
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_ui_stop(args: argparse.Namespace) -> int:
+    pid_file = ui_pid_file_for_port(args.port)
+    if not os.path.isfile(pid_file):
+        print(f"No UI PID file found for port {args.port}.")
+        return 0
+    try:
+        pid = int(open(pid_file, encoding="utf-8").read().strip())
+    except Exception:
+        print(f"Invalid PID file: {pid_file}", file=sys.stderr)
+        return 1
+    if not is_pid_alive(pid):
+        try:
+            os.remove(pid_file)
+        except OSError:
+            pass
+        print(f"UI server (pid={pid}) is not running; cleaned stale PID file.")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.time() + 3.0
+    while time.time() < deadline and is_pid_alive(pid):
+        time.sleep(0.1)
+    if is_pid_alive(pid):
+        os.kill(pid, signal.SIGKILL)
+    try:
+        os.remove(pid_file)
+    except OSError:
+        pass
+    print(f"Stopped claude-agent UI server on port {args.port} (pid={pid}).")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="claude-agent", description="Real-time Claude Code delegation runner & monitor")
+    sub = p.add_subparsers(dest="subcommand", required=True)
+
+    pr = sub.add_parser("run", help="Run a Claude Code delegated task with streaming progress & watchdog")
+    pr.add_argument("prompt", nargs="?", help="Prompt text (or '-' for stdin)")
+    pr.add_argument("--prompt-file", help="Read prompt from file")
+    pr.add_argument("--task", type=sanitize_task_name, help="Task identifier (used for logs, state, and --resume)")
+    pr.add_argument("--cwd", default=os.getcwd(), help="Working directory (must be valid project/workspace)")
+    pr.add_argument("--mode", choices=["code", "auto", "review"], default="code")
+    pr.add_argument("--dont-ask", action="store_true", help="Use Claude --permission-mode dontAsk")
+    pr.add_argument("--resume", nargs="?", const="__AUTO__", help="Resume previous session (or pass explicit session ID)")
+    pr.add_argument("--new", action="store_true", help="Ignore previous saved session for --task")
+    pr.add_argument("--worktree", nargs="?", const="", help="Run inside an isolated git worktree")
+    pr.add_argument("--omc", help="Prepend OMC workflow directive (e.g. tdd, execute, fix-ci)")
+    pr.add_argument("--agent", help="Forward --agent <name> (e.g. oh-my-claudecode:executor)")
+    pr.add_argument("--allowed-tools", help="Forward --allowedTools")
+    pr.add_argument("--idle-timeout", type=int, default=600, help="Seconds without substantive LLM output before liveness check / stall (default: 600)")
+    pr.add_argument("--tool-timeout", type=int, default=600, help="Seconds while a tool is running before liveness check / stall (default: 600)")
+    pr.add_argument("--max-time", type=int, default=0, help="Max wall-clock seconds per attempt (0 = unlimited)")
+    pr.add_argument("--retries", type=int, default=0, help="Auto-resume attempts after stall (default: 0)")
+    pr.add_argument("--heartbeat", type=int, default=30, help="Heartbeat log interval in seconds (default: 30)")
+    pr.add_argument("--model", help="Optional model override (omitted by default to respect user settings)")
+    pr.add_argument("--effort", help="Optional effort override (omitted by default)")
+    pr.add_argument("--quiet-text", action="store_true", help="Suppress streaming text lines, show tools & summary")
+    pr.add_argument("--ui-port", type=int, default=8765, help="Port for singleton live dashboard auto-start (default: 8765)")
+    pr.add_argument("--no-ui", action="store_true", help="Skip auto-starting the singleton live dashboard")
+    pr.set_defaults(func=cmd_run)
+
+    ps = sub.add_parser("status", help="Show status of all recorded runs")
+    ps.set_defaults(func=cmd_status)
+
+    pt = sub.add_parser("tail", help="Inspect formatted timeline events for a task")
+    pt.add_argument("task", type=sanitize_task_name, help="Task identifier")
+    pt.add_argument("-f", "--follow", action="store_true", help="Follow new events")
+    pt.set_defaults(func=cmd_tail)
+
+    for name, func, help_text in (
+        ("stop", cmd_stop, "Stop a delegated task"),
+        ("diff", cmd_diff, "Show the recorded or live Git diff for a task"),
+    ):
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("task", type=sanitize_task_name, help="Task identifier")
+        command.set_defaults(func=func)
+
+    pu = sub.add_parser("ui", help="Launch local Onyx web monitor dashboard")
+    pu.add_argument("--port", type=int, default=8765)
+    pu.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
+    pu.set_defaults(func=cmd_ui)
+
+    pus = sub.add_parser("ui-stop", help="Stop background singleton dashboard server")
+    pus.add_argument("--port", type=int, default=8765)
+    pus.set_defaults(func=cmd_ui_stop)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

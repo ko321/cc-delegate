@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "cc": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/server.mjs"
+      ],
+      "tools": {
+        "cc_run": {
+          "eager": true
+        },
+        "cc_status": {
+          "eager": true
+        },
+        "cc_stop": {
+          "eager": true
+        },
+        "cc_diff": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

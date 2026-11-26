@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Claude 监控",
+  "description": "实时监控本地 Claude Code 委派任务进度、看门狗心跳、行内 Diff 与一键中止。",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Claude 监控",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Claude 监控"
+      }
+    ]
+  }
+}
