@@ -3,7 +3,6 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { Response, SidecarApp } from 'sidecar_sdk';
 
 const SKILL_ROOT = fileURLToPath(new URL('../../skills/cc-delegate/', import.meta.url));
@@ -11,11 +10,10 @@ const DASHBOARD_HTML = path.join(SKILL_ROOT, 'assets', 'dashboard.html');
 const RUNNER = path.join(SKILL_ROOT, 'scripts', 'claude-agent');
 const RUNS_ROOT = path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'cc-delegate', 'runs');
 const DIFF_LIMIT = 65536;
-const VIEW_PORT = 47892;
 const ACTIVE_STATUSES = new Set(['running', 'waiting_model', 'tool_running', 'retrying']);
-const RECEIPT_FIELDS = ['gate_verdict', 'flags', 'verify_results', 'auto_fix_used', 'diff_lines', 'review_summary', 'review_recommended'];
+const RECEIPT_FIELDS = ['gate_verdict', 'flags', 'verify_results', 'auto_fix_used', 'diff_lines', 'review_summary',
+  'review_recommended', 'human_intervened', 'human_interventions'];
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, no-cache, must-revalidate' };
-const execFileAsync = promisify(execFile);
 
 export function sanitizeTaskName(name) {
   const cleaned = String(name || '').trim().replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -69,53 +67,55 @@ export function getReceipt(taskRaw, runsRoot = RUNS_ROOT) {
   return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
 }
 
-async function viewCommand(command, port) {
-  if (typeof port === 'string' && /^[0-9]{1,5}$/.test(port)) port = Number(port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new RangeError('Expected a port between 1 and 65535');
-  }
-  // Let the runner own the proxy-free health check, PID validation and locking.
-  const options = { encoding: 'utf-8', timeout: 15000, maxBuffer: 16384 };
-  try {
-    const { stdout } = await execFileAsync(RUNNER, [command, '--port', String(port)], options);
-    return JSON.parse(stdout);
-  } catch (err) {
-    // The runner also returns structured JSON on a handled (exit 1) failure.
-    if (err.code === 1 && err.stdout) {
-      try {
-        const result = JSON.parse(err.stdout);
-        if (result?.ok === false) return result;
-      } catch {
-        // Do not expose raw process output or spawn errors to the UI.
+function runnerCommand(args, input) {
+  return new Promise(resolve => {
+    const child = execFile(RUNNER, args, { encoding: 'utf-8', timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      if (!err || err.code === 1) {
+        try {
+          const result = JSON.parse(stdout);
+          if (typeof result?.ok === 'boolean') return resolve(result);
+        } catch {
+          // Do not expose raw process output or spawn errors to the UI.
+        }
       }
-    }
-    return { ok: false, error: `claude-view: ${command} failed; check claude-agent and claude_view.log` };
+      resolve({ ok: false, error: `Unable to ${args[0]} task`, http_status: 500 });
+    });
+    child.stdin.on('error', () => {}); // Validation may reject the request before stdin is read.
+    child.stdin.end(input);
+  });
+}
+
+function validTask(task) {
+  return typeof task === 'string' && /^[a-zA-Z0-9._-]+$/.test(task) && !['.', '..'].includes(task);
+}
+
+export async function getTranscript(taskRaw, agentId = '', runsRoot = RUNS_ROOT) {
+  if (!validTask(taskRaw)) return { ok: false, error: 'Missing or invalid task', http_status: 400 };
+  if (typeof agentId !== 'string' || (agentId && !/^[a-zA-Z0-9_-]{3,64}$/.test(agentId))) {
+    return { ok: false, error: 'Invalid agent_id', http_status: 400 };
   }
+  const args = ['transcript', '--runs-root', runsRoot];
+  if (agentId) args.push(`--agent=${agentId}`);
+  return runnerCommand([...args, '--', taskRaw]);
 }
 
-export function getViewStatus(port = VIEW_PORT) {
-  return viewCommand('view-status', port);
-}
-
-export function startView(port = VIEW_PORT) {
-  return viewCommand('view-start', port);
-}
-
-export function stopView(port = VIEW_PORT) {
-  return viewCommand('view-stop', port);
+export async function interveneRun(taskRaw, prompt, interrupt = false, runsRoot = RUNS_ROOT) {
+  if (!validTask(taskRaw)) return { ok: false, error: 'Missing or invalid task', http_status: 400 };
+  if (typeof prompt !== 'string' || !prompt.trim() || [...prompt.trim()].length > 8000 || typeof interrupt !== 'boolean') {
+    return { ok: false, error: 'Expected a non-empty prompt (at most 8000 characters) and a boolean interrupt', http_status: 400 };
+  }
+  const args = ['steer', '--runs-root', runsRoot];
+  if (interrupt) args.push('--interrupt');
+  return runnerCommand([...args, '--', taskRaw, '-'], prompt);
 }
 
 function jsonResponse(status, data) {
   return new Response(JSON.stringify(data), { status, contentType: 'application/json', headers: NO_STORE_HEADERS });
 }
 
-async function viewRoute(action, data) {
-  try {
-    const result = await action(data?.port);
-    return result.ok === false ? jsonResponse(500, result) : result;
-  } catch (err) {
-    return jsonResponse(400, { error: err.message });
-  }
+async function runnerResponse(action) {
+  const result = await action;
+  return jsonResponse(result.ok ? 200 : result.http_status, result);
 }
 
 function runDetail(data, read, missingMessage) {
@@ -219,9 +219,8 @@ if (process.env.CC_DELEGATE_SIDECAR_TEST !== '1') {
   app.api('/api/events', data => runDetail(data, task => getEvents(task, data?.since || 0)), 'GET');
   app.api('/api/diff', data => runDetail(data, getDiff, 'Run not found'), 'GET');
 
-  app.api('/api/view/status', data => viewRoute(getViewStatus, data), 'GET');
-  app.api('/api/view/start', data => viewRoute(startView, data), 'POST');
-  app.api('/api/view/stop', data => viewRoute(stopView, data), 'POST');
+  app.api('/api/transcript', data => runnerResponse(getTranscript(data?.task, data?.agent)), 'GET');
+  app.api('/api/intervene', data => runnerResponse(interveneRun(data?.task, data?.prompt, data?.interrupt)), 'POST');
 
   app.api('/api/stop', (data) => {
     const task = sanitizeTaskName(data?.task);

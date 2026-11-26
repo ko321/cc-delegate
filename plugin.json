@@ -1,6 +1,6 @@
 {
   "name": "cc-delegate",
   "displayName": "CC Delegate",
-  "description": "Delegate coding to local Claude Code with async receipts, four-layer verification, and an on-demand claude-view control plane.",
-  "version": "3.0.0"
+  "description": "Delegate coding to local Claude Code with async receipts, four-layer verification, a native transcript dashboard, and context-synced human intervention.",
+  "version": "3.1.0"
 }

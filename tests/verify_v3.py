@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """v3 verification: local Git, mock executables, loopback HTTP, and stdio only."""
 
+from contextlib import redirect_stdout
 import http.client
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -30,6 +32,7 @@ import json, os, sys, time
 from pathlib import Path
 
 argv = sys.argv[1:]
+assert "--model" not in argv and "--effort" not in argv
 prompt = sys.stdin.read()
 cwd = Path.cwd()
 with open(os.environ["MOCK_CALLS"], "a", encoding="utf-8") as log:
@@ -139,9 +142,33 @@ class Checks(unittest.TestCase):
         return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
                                        cwd=self.cwd, env=self.env, text=True).strip()
 
-    def cli(self, *args):
+    def cli(self, *args, input=None):
         return subprocess.run([sys.executable, str(RUNNER), *args], env=self.env, cwd=self.cwd,
-                              capture_output=True, text=True, timeout=15)
+                              capture_output=True, text=True, timeout=15, input=input)
+
+    def write_run(self, task, **state):
+        folder = self.runs / task
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "state.json").write_text(json.dumps({"task": task, "cwd": str(self.cwd), **state}))
+        return folder
+
+    def write_transcript(self, *rows, sid="mock-session", agent=None):
+        project = self.home / ".claude/projects/workspace"
+        target = project / f"{sid}.jsonl" if agent is None else project / sid / "subagents" / f"agent-{agent}.jsonl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return target
+
+    def transcript(self, task, agent=None):
+        return runner.load_transcript(task, agent, runs_root=self.runs, projects_root=self.home / ".claude/projects")
+
+    def wait_session(self, task):
+        for _ in range(100):
+            state = self.read(task, "state.json")
+            if state.get("session_id") and state.get("pid"):
+                return state
+            time.sleep(0.03)
+        self.fail(f"Task did not start a session: {task}")
 
     def run_task(self, task, prompt, *args, rc=0):
         p = self.cli("run", "--task", task, "--no-ui", "--quiet-stream", *args, prompt)
@@ -154,12 +181,18 @@ class Checks(unittest.TestCase):
     def seen(self):
         return [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
 
-    def wait_receipt(self, task):
+    def wait_receipt(self, task, *, custom_root=False):
         for _ in range(150):
-            p = self.cli("receipt", task)
-            if p.returncode == 0:
-                return json.loads(p.stdout)
-            self.assertEqual(p.returncode, 1, p.stderr)
+            if custom_root:
+                try:
+                    return self.read(task, "receipt.json")
+                except FileNotFoundError:
+                    pass
+            else:
+                p = self.cli("receipt", task)
+                if p.returncode == 0:
+                    return json.loads(p.stdout)
+                self.assertEqual(p.returncode, 1, p.stderr)
             time.sleep(0.03)
         self.fail(f"No receipt for {task}")
 
@@ -410,14 +443,29 @@ class Checks(unittest.TestCase):
         self.assertTrue(data["review_recommended"])
         self.assertEqual(data["review_summary"], "")
         (self.cwd / "result.txt").unlink()
-        data = self.run_task("review", "CREATE BIG", "--auto-review", "--review-threshold", "2", "--criteria", "Deliver result.txt",
-                             "--verify", "test -f result.txt", "--model", "explicit-model", "--effort", "low")
+        args = runner.build_parser().parse_args([
+            "run", "--task", "review", "--cwd", str(self.cwd), "--runs-root", str(self.runs), "--no-ui", "--quiet-stream",
+            "--auto-review", "--review-threshold", "2", "--criteria", "Deliver result.txt",
+            "--verify", "test -f result.txt", "CREATE BIG",
+        ])
+        args.model, args.effort = "explicit-model", "low"
+        run_once = runner.run_once
+
+        def inspect_main_command(command, *params):
+            # Check override routing at the subprocess boundary without passing
+            # either flag to an executable, even the Claude fixture.
+            for flag, value in (("--model", args.model), ("--effort", args.effort)):
+                self.assertEqual(command[command.index(flag) + 1], value)
+            return run_once(command[:-4], *params)
+
+        out = io.StringIO()
+        with patch.dict(os.environ, self.env), patch.object(runner, "run_once", inspect_main_command), redirect_stdout(out):
+            self.assertEqual(runner.cmd_run(args), 0)
+        data = json.loads(out.getvalue())
         self.assertEqual(data["gate_verdict"], "warn")
         self.assertTrue(data["review_summary"].startswith("CONCERNS:") and len(data["review_summary"]) <= 650)
         self.assertNotIn("mock_secret_123456", data["review_summary"])
-        _, main, review = self.seen()
-        self.assertIn("--model", main["argv"])
-        self.assertIn("--effort", main["argv"])
+        _, _, review = self.seen()
         self.assertEqual(review["argv"], ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"])
         for part in ("AC-1", "Deliver result.txt", "test -f result.txt", "+ready"):
             self.assertIn(part, review["prompt"])
@@ -433,7 +481,7 @@ class Checks(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 1.0)
         self.assertEqual((ack["ok"], ack["status"], ack["task"]), (True, "running", "async"))
         self.assertEqual(ack["run_dir"], str(self.runs / "async"))
-        self.assertEqual(ack["claude_view_url"], "http://127.0.0.1:47892")
+        self.assertNotIn("claude_view_url", ack)
         self.assertEqual(self.cli("receipt", "async").returncode, 1)
         self.assertEqual(self.cli("run", "--task", "async", "--detach", "--no-ui", "NO_CHANGE").returncode, 1)
         data = self.wait_receipt("async")
@@ -493,15 +541,22 @@ class Checks(unittest.TestCase):
         self.assertEqual((committed["gate_verdict"], committed["files_changed"]), ("pass", ["result.txt"]))
 
     def test_stop_interrupts_verification_before_it_can_write(self):
-        command = "touch verify-started; sleep 3; touch verify-finished"
+        command = "touch verify-started; while [ ! -f verify-release ]; do sleep 0.05; done; touch verify-finished"
         self.run_task("stop-verify", "CREATE", "--detach", "--verify", command)
-        for _ in range(100):
-            if (self.cwd / "verify-started").exists():
-                break
-            time.sleep(0.03)
-        self.assertTrue((self.cwd / "verify-started").exists())
-        self.assertEqual(self.cli("stop", "stop-verify").returncode, 0)
-        self.assertEqual(self.wait_receipt("stop-verify")["status"], "stopped")
+        release = self.cwd / "verify-release"
+        try:
+            for _ in range(100):
+                if (self.cwd / "verify-started").exists():
+                    break
+                time.sleep(0.03)
+            self.assertTrue((self.cwd / "verify-started").exists())
+            pid = self.read("stop-verify", "state.json")["pid"]
+            self.assertTrue(runner.is_pid_alive(pid))
+            self.assertEqual(self.cli("stop", "stop-verify").returncode, 0)
+            self.assertFalse(runner.is_pid_alive(pid))
+            self.assertEqual(self.wait_receipt("stop-verify")["status"], "stopped")
+        finally:
+            release.touch()
         self.assertFalse((self.cwd / "verify-finished").exists())
 
     def test_view_does_not_stop_unowned_pid_group(self):
@@ -518,26 +573,215 @@ class Checks(unittest.TestCase):
                 if other.poll() is None:
                     other.terminate()
 
-    def test_standalone_view_endpoints_and_cli(self):
+    def test_transcript_correlates_native_messages_and_subagents(self):
+        folder = self.write_run("native", session_id="mock-session")
+        (folder / "interventions.json").write_text(json.dumps([
+            {"id": "i1", "ts": 1, "mode": "followup", "session_id": "mock-session", "prompt": "Change [REDACTED]"},
+        ]))
+
+        def row(role, content, **metadata):
+            return {"type": role, "timestamp": "2026-11-26T12:00:00Z", "message": {"content": content}, **metadata}
+
+        def tool(tool_id, name, **inp):
+            return {"type": "tool_use", "id": tool_id, "name": name, "input": inp}
+
+        def result(tool_id, content, is_error=False):
+            return {"type": "tool_result", "tool_use_id": tool_id, "content": content, "is_error": is_error}
+
+        file_path = str(self.cwd / "main.py")
+        main = self.write_transcript(
+            {"type": "attachment", "message": {"content": "NOT A PROMPT"}},
+            row("user", "META", isMeta=True),
+            row("user", "Do the work"),
+            row("assistant", [
+                {"type": "thinking", "thinking": f"Thought {SECRET} " + "🌍" * 9000},
+                tool("edit", "Edit", file_path=file_path, old_string=f"# {SECRET}\nold\n", new_string="new\n"),
+                tool("multi", "MultiEdit", file_path=file_path, edits=[{"old_string": "x", "new_string": "y"}]),
+                tool("write", "Write", file_path=file_path, content="line 1\nline 2\n"),
+            ], thinkingDurationMs=45),
+            row("assistant", [tool("bash", "Bash", command=f"printf '{SECRET}'", description="Run check"),
+                              tool("read", "Read", file_path=file_path, token="private_12345678"),
+                              tool("agent", "Agent", subagent_type="Explore", description="Inspect project"),
+                              tool("task", "Task", description="Still working")]),
+            row("user", [result("bash", [{"type": "text", "text": f"error: {SECRET}"}], True),
+                         result("edit", "updated"), result("read", "r" * 4000)]),
+            row("user", [result("agent", "Agent done")], toolUseResult={"agentId": "helper-01"}),
+            row("assistant", [{"type": "text", "text": "Done"}]),
+            row("user", [{"type": "text", "text": f"Change {SECRET}"}]),
+            row("user", "[Human Intervention]\nMake it shorter"),
+        )
+        with main.open("a") as f:
+            f.write('{"type":"assistant"')  # A live append need not end in a complete row.
+        self.write_transcript(row("assistant", [{"type": "text", "text": "Nested answer"}]), agent="helper-01")
+        self.write_transcript(row("user", "Other subagent"), agent="aaa")
+        (main.parent / "other-session.jsonl").write_text(json.dumps(row("user", "UNRELATED")))
+        view = self.transcript("native")
+        self.assertEqual((view["ok"], view["source"], view["session_id"], view["truncated"]),
+                         (True, "claude_jsonl", "mock-session", False))
+        self.assertEqual(view["subagents"], [{"agent_id": "aaa"}, {"agent_id": "helper-01"}])
+        turns = [item for item in view["items"] if item["kind"] == "assistant_turn"]
+        tools = {tool["id"]: tool for turn in turns for tool in turn["tools"]}
+        self.assertEqual(turns[-1]["text"], "Done")
+        thinking = turns[0]["thinking"][0]
+        self.assertEqual(thinking["duration_ms"], 45)
+        self.assertLessEqual(len(thinking["text"].encode()), 16 * 1024)
+        self.assertEqual((tools["edit"]["file_path"], tools["edit"]["old_string"], tools["edit"]["new_string"], tools["edit"]["completed"]),
+                         ("main.py", "# [REDACTED]\nold\n", "new\n", True))
+        self.assertEqual(tools["multi"]["edits"], [{"old_string": "x", "new_string": "y"}])
+        self.assertEqual((tools["write"]["content_preview"], tools["write"]["line_count"]), ("line 1\nline 2\n", 2))
+        self.assertEqual((tools["bash"]["command"], tools["bash"]["output"], tools["bash"]["completed"], tools["bash"]["is_error"]),
+                         ("printf '[REDACTED]'", "error: [REDACTED]", True, True))
+        self.assertLessEqual(len(tools["read"]["result_preview"].encode()), 1536)
+        self.assertEqual((tools["agent"]["agent_id"], tools["agent"]["subagent_available"], tools["agent"]["result_preview"]),
+                         ("helper-01", True, "Agent done"))
+        self.assertFalse(tools["task"]["subagent_available"])
+        prompts = [item for item in view["items"] if item["kind"] == "user_prompt"]
+        self.assertEqual([p["origin"] for p in prompts], ["dispatched", "human_intervention", "human_intervention"])
+        self.assertEqual(prompts[1]["text"], "Change [REDACTED]")
+        for secret in (SECRET, "private_12345678", "UNRELATED", "Nested answer", "META"):
+            self.assertNotIn(secret, json.dumps(view))
+        reply = self.cli("transcript", "native", "--agent", "helper-01", "--runs-root", str(self.runs))
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        nested = json.loads(reply.stdout)
+        self.assertEqual((nested["agent_id"], nested["items"][0]["text"]), ("helper-01", "Nested answer"))
+
+    def test_transcript_rejects_unsafe_paths_and_falls_back(self):
+        folder = self.write_run("safe", session_id="mock-session")
+        event = {"seq": 1, "kind": "tool", "summary": f"check {SECRET}"}
+        (folder / "events.jsonl").write_text(json.dumps(event) + "\n{partial")
+        main = self.write_transcript()
+        main.unlink()
+        outside = self.tmp / "private.jsonl"
+        outside.write_text('{"type":"user","message":{"content":"PRIVATE"}}\n')
+        main.symlink_to(outside)
+        projects = main.parent.parent
+        (projects / "escape").symlink_to(self.tmp, target_is_directory=True)
+        (self.tmp / main.name).write_bytes(outside.read_bytes())
+        fallback = self.transcript("safe")
+        self.assertEqual((fallback["source"], fallback["subagents"], fallback["truncated"], fallback["items"]),
+                         ("fallback_events", [], False, [{**event, "summary": "check [REDACTED]"}]))
+        self.assertEqual(self.transcript("safe", "agent123")["http_status"], 404)
+        main.unlink()
+        os.mkfifo(main)
+        self.assertEqual(self.transcript("safe")["source"], "fallback_events")
+        main.unlink()
+        self.write_transcript({"type": "user", "message": {"content": "Main only"}})
+        subagent = self.write_transcript(agent="agent123")
+        subagent.unlink()
+        subagent.symlink_to(outside)
+        self.assertEqual(self.transcript("safe")["subagents"], [])
+        self.assertEqual(self.transcript("safe", "agent123")["http_status"], 404)
+        for name in ("..", "../safe", "safe/", "safe\x00"):
+            self.assertEqual(self.transcript(name)["http_status"], 400)
+            self.assertEqual(self.transcript("safe", name)["http_status"], 400)
+        (self.runs / "symlink").symlink_to(folder, target_is_directory=True)
+        self.assertEqual(self.transcript("symlink")["http_status"], 404)
+        for sid in ("../bad", "x/y/z", "\\bad", "null\x00id", "abc", "a" * 129):
+            self.write_run("bad", session_id=sid)
+            self.assertEqual(self.transcript("bad")["http_status"], 400)
+        self.assertEqual(self.transcript("missing")["http_status"], 404)
+        self.write_run("starting", status="running")
+        self.assertEqual(self.transcript("starting")["source"], "fallback_events")
+
+    def test_transcript_tails_items_and_caps_utf8_payload(self):
+        self.write_run("large", session_id="mock-session")
+        for count, text, expected in ((260, "short", 250), (65, "🌍" * 3200, None)):
+            with self.subTest(count=count):
+                self.write_transcript(*({"type": "user", "message": {"content": f"{i} {text}"}} for i in range(count)))
+                result = self.transcript("large")
+                self.assertTrue(result["truncated"])
+                self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), 512 * 1024)
+                self.assertTrue(result["items"][-1]["text"].startswith(f"{count - 1} "))
+                if expected:
+                    self.assertEqual((len(result["items"]), result["items"][0]["text"]), (expected, "10 short"))
+                else:
+                    self.assertLess(len(result["items"]), count)
+
+    def test_steer_validates_and_preserves_receipt_context_under_compaction(self):
+        steer = lambda task, prompt, **kw: runner.steer_task(task, prompt, runs_root=self.runs, **kw)
+        self.assertEqual(steer("..", "prompt")["http_status"], 400)
+        self.assertEqual(steer("missing", "prompt")["http_status"], 404)
+        self.write_run("no-session", status="done")
+        self.assertEqual(steer("no-session", "prompt")["http_status"], 400)
+        self.write_run("bad-cwd", session_id="mock-session", cwd=str(self.tmp / "missing"))
+        self.assertEqual(steer("bad-cwd", "prompt")["http_status"], 400)
+        for prompt in ("   ", "a" * 8001, 12):
+            self.assertEqual(steer("no-session", prompt)["http_status"], 400)
+        folder = self.write_run("steer", status="done", session_id="mock-session", mode="review")
+        custom_root = self.tmp / "custom-runs"
+        self.runs.rename(custom_root)
+        self.runs = custom_root
+        history = [{"id": f"i{i}", "ts": i, "mode": "followup", "prompt": "first " + "🌍" * 250,
+                    "session_id": "mock-session"} for i in range(6)]
+        (custom_root / folder.name / "interventions.json").write_text(json.dumps(history))
+        response = self.cli("steer", "steer", "--runs-root", str(custom_root), "-", input=f" Review {SECRET} ")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        ack = json.loads(response.stdout)
+        self.assertEqual((ack["mode"], ack["session_id"], ack["interventions_count"]), ("followup", "mock-session", 7))
+        receipt = self.wait_receipt("steer", custom_root=True)
+        state = self.read("steer", "state.json")
+        self.assertEqual(receipt["status"], "done")
+        for data in (state, receipt):
+            self.assertIs(data["human_intervened"], True)
+            self.assertEqual(len(data["human_interventions"]), 5)
+            self.assertEqual(data["human_interventions"][-1]["prompt"], "Review [REDACTED]")
+        self.assertEqual([item["ts"] for item in state["human_interventions"][:-1]], [2, 3, 4, 5])
+        self.assertEqual(len(state["human_interventions"][0]["prompt"]), 240)
+        self.assertLessEqual(len(receipt["human_interventions"][0]["prompt"]), 100)
+        self.assertLessEqual((custom_root / "steer/receipt.json").stat().st_size, 2800)
+        self.assertNotIn(SECRET, json.dumps(self.read("steer", "interventions.json")))
+        early_trim = runner.compact_receipt({"human_intervened": True, "human_interventions": state["human_interventions"][-2:],
+                                             "claude_summary": "🌍" * 1000, "files_changed": ["result.txt"]})
+        self.assertEqual(early_trim["human_interventions"], state["human_interventions"][-2:])
+        self.assertIs(early_trim["human_intervened"], True)
+
+    def test_steer_can_interrupt_a_resume_owned_by_the_same_process(self):
+        self.write_run("twice", status="done", mode="review", session_id="mock-session")
+        with patch.dict(os.environ, self.env):
+            first = runner.steer_task("twice", "WAIT", runs_root=self.runs)
+            self.assertTrue(first["ok"], first)
+            self.addCleanup(self.cli, "stop", "twice")
+            self.wait_session("twice")
+            resumed = runner.steer_task("twice", "Finish now", interrupt=True, runs_root=self.runs)
+            self.assertTrue(resumed["ok"], resumed)
+        self.assertEqual(resumed["interventions_count"], 2)
+        self.assertEqual(self.wait_receipt("twice")["status"], "done")
+
+    def test_receipt_size_limit_keeps_all_intervention_entries(self):
+        history = [{"ts": n, "mode": "interrupt", "prompt": "🌍" * 240} for n in range(5)]
+        packed = runner.compact_receipt({
+            "task": "t" * 200, "session_id": "s" * 128, "status": "done", "exit_code": 0,
+            "model": "m" * 100, "resume_cmd": "claude --resume " + "s" * 128,
+            "human_intervened": True, "human_interventions": history, "claude_summary": "x" * 2000,
+            "gate_verdict": "warn", "flags": [{"code": name, "severity": "warn", "message": ""}
+                for name in ("OUT_OF_SCOPE", "STRAY_FILES", "STUB_OR_TODO")],
+            "verify_results": [], "files_changed": [], "review_summary": "r" * 300,
+        })
+        self.assertLessEqual(len(runner.compact_json(packed).encode()), 2800)
+        self.assertIs(packed["human_intervened"], True)
+        self.assertEqual([item["ts"] for item in packed["human_interventions"]], list(range(5)))
+        self.assertTrue(all(0 < len(item["prompt"]) <= 100 for item in packed["human_interventions"]))
+
+    def test_standalone_transcript_and_intervention_endpoints(self):
         self.run_task("api", "CREATE")
-        self.reject_credentials_in_mock_view()
+        (self.cwd / "result.txt").unlink()
+        self.write_transcript({"type": "user", "message": {"content": "Initial prompt"}})
+        self.write_transcript({"type": "user", "message": {"content": "Nested prompt"}}, agent="agent123")
         self.assertEqual(self.cli("receipt", "missing").returncode, 1)
-        ui_port, view_port = free_port(), free_port()
-        while view_port == ui_port:
-            view_port = free_port()
+        ui_port = free_port()
         with subprocess.Popen([sys.executable, RUNNER, "ui", "--port", str(ui_port), "--no-open"],
                               env=self.env, stdout=subprocess.PIPE, text=True) as proc:
             def request(method, path, data=None, **headers):
-                with_conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=12)
+                headers.setdefault("Content-Type", "application/json")
+                conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=12)
                 try:
-                    if data is not None:
-                        headers["Content-Type"] = "application/json"
-                    with_conn.request(method, path, None if data is None else json.dumps(data), headers)
-                    with with_conn.getresponse() as resp:
+                    conn.request(method, path, None if data is None else json.dumps(data), headers)
+                    with conn.getresponse() as resp:
                         return resp.status, resp.read()
                 finally:
-                    with_conn.close()
+                    conn.close()
             try:
+                rc = None
                 for _ in range(80):
                     try:
                         rc, body = request("GET", "/api/runs")
@@ -549,39 +793,83 @@ class Checks(unittest.TestCase):
                 rc, body = request("GET", "/")
                 self.assertEqual(rc, 200)
                 html = body.decode("utf-8")
-                for marker in ("/preload.js", "claude-view", "claude --resume", "验收门禁与当前状态", "精简事件流"):
+                for marker in ("/preload.js", "对话流", "验收门禁", "claude --resume", "/api/transcript",
+                               "/api/intervene", "receipt.json", "x-sidecar-token", "已人工介入",
+                               "继续追问 (--resume)", "打断并纠正", "你的插话纠正", "Antigravity 派发指令"):
                     with self.subTest(marker=marker):
                         self.assertIn(marker, html)
+                for retired in ("claude-view", "/api/view/"):
+                    with self.subTest(retired=retired):
+                        self.assertNotIn(retired, html)
                 self.assertEqual(request("GET", "/api/receipt?task=missing")[0], 404)
                 self.assertEqual(request("GET", "/api/receipt?task=..")[0], 400)
                 self.assertEqual(request("GET", "/api/receipt?task=api", Host="invalid.example")[0], 403)
-                self.assertEqual(request("POST", "/api/view/start", {"port": view_port}, Host="invalid.example")[0], 403)
-                self.assertEqual(request("POST", "/api/view/start", Origin="https://invalid.example")[0], 403)
+                payload = {"task": "active", "prompt": f"CREATE after correction {SECRET}"}
+                for headers in ({"Host": "invalid.example"}, {"Origin": "https://invalid.example"},
+                                {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+                    self.assertEqual(request("POST", "/api/intervene", payload, **headers)[0], 403)
+                self.assertEqual(request("POST", "/api/intervene", payload, **{"Content-Type": "text/plain"})[0], 415)
+                self.assertEqual(request("POST", "/api/intervene", {**payload, "prompt": "a" * 16385})[0], 400)
+                self.assertEqual(request("POST", "/api/intervene", {**payload, "interrupt": "true"})[0], 400)
+                self.assertEqual(request("POST", "/api/intervene", payload)[0], 404)
                 rc, body = request("GET", "/api/receipt?task=api")
                 self.assertEqual((rc, json.loads(body)["task"]), (200, "api"))
                 started = self.read("api", "state.json")["started_at"]
                 for path in ("/api/receipt", "/api/diff", "/api/events"):
                     self.assertEqual(request("GET", f"{path}?task=api&started_at=1")[0], 409)
                     self.assertEqual(request("GET", f"{path}?task=api&started_at={started}")[0], 200)
-                path = f"/api/view/status?port={view_port}"
-                rc, body = request("GET", path)
-                self.assertEqual((rc, json.loads(body)["running"]), (200, False))
-                self.assertEqual(request("GET", "/api/view/status?port=70000")[0], 400)
-                rc, body = request("POST", "/api/view/start", {"port": view_port})
-                self.assertEqual((rc, json.loads(body)["running"]), (200, True))
-                self.assertTrue((self.base / f"claude_view_{view_port}.pid").exists())
-                self.assertTrue((self.base / "claude_view.log").exists())
-                status = json.loads(self.cli("view-status", "--port", str(view_port)).stdout)
-                self.assertTrue(status["running"] and status["managed"] and status["pid"] > 0)
-                again = json.loads(self.cli("view-start", "--port", str(view_port)).stdout)
-                self.assertTrue(again["already_running"])
-                rc, body = request("POST", "/api/view/stop", {"port": view_port})
-                self.assertEqual((rc, json.loads(body)["running"]), (200, False))
-                self.assertFalse(json.loads(request("GET", path)[1])["running"])
-                self.assertFalse((self.base / f"claude_view_{view_port}.pid").exists())
+                for method, path in (("GET", "status"), ("POST", "start"), ("POST", "stop")):
+                    self.assertEqual(request(method, f"/api/view/{path}")[0], 404)
+                for query, expected in (("", "Initial prompt"), ("&agent=agent123", "Nested prompt")):
+                    rc, body = request("GET", f"/api/transcript?task=api{query}")
+                    self.assertEqual((rc, json.loads(body)["items"][0]["text"]), (200, expected))
+                self.assertEqual(request("GET", "/api/transcript?task=api&agent=..%2Fbad")[0], 400)
+                self.assertEqual(request("GET", "/api/transcript?task=api&agent=missing")[0], 404)
+
+                verify = "value='fixture_12345678'; test 'token=fixture_12345678' = \"token=$value\" && test -f result.txt"
+                self.run_task("active", "WAIT", "--detach", "--scope", "result.txt", "--criteria", "Only result.txt",
+                              "--verify", verify, "--auto-fix-max", "0", "--auto-review", "--review-threshold", "0")
+                before = self.wait_session("active")
+                self.assertEqual(before["contract_scope"], ["result.txt"])
+                self.assertEqual(before["contract_criteria"], ["Only result.txt"])
+                self.assertEqual(before["contract_verify"], [verify.replace("token=fixture_12345678", "token=[REDACTED]")])
+                rc, body = request("POST", "/api/intervene", payload)
+                self.assertEqual((rc, json.loads(body)["code"]), (409, "TASK_RUNNING"))
+                self.assertFalse((self.runs / "active/interventions.json").exists())
+                rc, body = request("POST", "/api/intervene", {**payload, "interrupt": True},
+                                   Origin=f"http://127.0.0.1:{ui_port}", **{"Sec-Fetch-Site": "same-origin"})
+                self.assertEqual(rc, 200, body)
+                ack = json.loads(body)
+                self.assertEqual((ack["mode"], ack["session_id"], ack["interventions_count"]), ("interrupt", "mock-session", 1))
+                self.assertNotEqual(ack["pid"], before["runner_pid"])
+                self.assertFalse(runner.is_pid_alive(before["pid"]))
+                receipt = self.wait_receipt("active")
+                self.assertEqual((receipt["status"], receipt["gate_verdict"], receipt["criteria"]),
+                                 ("done", "warn", ["Only result.txt"]))
+                self.assertTrue(receipt["verify_results"][0]["passed"])
+                self.assertTrue(receipt["review_summary"].startswith("CONCERNS:"))
+                self.assertNotIn("claude_view_url", receipt)
+                history = self.read("active", "interventions.json")
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["session_id"], "mock-session")
+                self.assertTrue(history[0]["id"])
+                expected = {"ts": history[0]["ts"], "mode": "interrupt", "prompt": "CREATE after correction [REDACTED]"}
+                state = self.read("active", "state.json")
+                for data in (receipt, state):
+                    self.assertTrue(data["human_intervened"])
+                    self.assertEqual(data["human_interventions"], [expected])
+                self.assertEqual((state["auto_fix_max"], state["auto_review"], state["review_threshold"]), (0, True, 0))
+                self.assertEqual((self.runs / "active/contract.json").stat().st_mode & 0o777, 0o600)
+                resumed = self.seen()[-2]
+                argv = resumed["argv"]
+                self.assertEqual(argv[argv.index("--resume") + 1], "mock-session")
+                self.assertNotIn("--model", argv)
+                self.assertNotIn("--effort", argv)
+                self.assertIn("[Human Intervention]\nCREATE after correction", resumed["prompt"])
+                self.assertIn("Restrict edits to these relative paths unless strictly required: result.txt", resumed["prompt"])
             finally:
-                self.cli("view-stop", "--port", str(view_port))
-                proc.send_signal(2)  # SIGINT lets the legacy UI remove its PID file.
+                self.cli("stop", "active")
+                proc.send_signal(2)  # SIGINT removes the UI PID file.
                 proc.wait(timeout=4)
 
     def sidecar(self, script, *, register_routes=False):
@@ -623,6 +911,7 @@ const runsRoot = {json.dumps(str(self.runs))};
             "verify_results": [{"cmd": "true", "exit_code": 0, "passed": True, "duration_ms": 2, "output_tail": "ok"}],
             "auto_fix_used": 1, "diff_lines": {"added": 2, "deleted": 1, "total": 3},
             "review_summary": "CONCERNS: check extra file", "review_recommended": False,
+            "human_intervened": True, "human_interventions": [{"ts": 1, "mode": "followup", "prompt": "Review again"}],
             "claude_summary": "receipt only",
         }
         for task, status, updated in (("done", "stopped", 2), ("legacy", "done", 1)):
@@ -645,7 +934,8 @@ assert.equal(monitor.getReceipt('..', runsRoot), null);
 const [done, legacy] = monitor.listRuns(runsRoot);
 assert.deepEqual(done, {{task:'done', status:'stopped', updated_at:2, gate_verdict:expected.gate_verdict,
   flags:expected.flags, verify_results:[...expected.verify_results, {{cmd:'false', exit_code:1, passed:false}}], auto_fix_used:1,
-  diff_lines:expected.diff_lines, review_summary:expected.review_summary, review_recommended:false}});
+  diff_lines:expected.diff_lines, review_summary:expected.review_summary, review_recommended:false,
+  human_intervened:true, human_interventions:expected.human_interventions}});
 assert.deepEqual(legacy, {{task:'legacy', status:'done', updated_at:1}});
 assert.equal(routes.size, 0);
 """)
@@ -656,24 +946,44 @@ assert.equal(routes.size, 0);
         mock = self.tmp / "bin/npx"
         mock.write_text(f"#!{sys.executable}\nimport os\nassert not any(key in os.environ for key in {secret_vars!r})\n{MOCK_NPX}")
 
-    def test_sidecar_view_checks_loopback_and_routes_delegate_lifecycle(self):
+    def test_legacy_view_cli_lifecycle_remains_local_and_strips_credentials(self):
         port = free_port()
-        self.run_task("sidecar", "CREATE")
         self.reject_credentials_in_mock_view()
+        args = ("--port", str(port))
+        pidfile = self.base / f"claude_view_{port}.pid"
         try:
-            self.sidecar(f"""
-const port = {port};
-const url = `http://127.0.0.1:${{port}}`;
-assert.equal(typeof monitor.getViewStatus, 'function', 'getViewStatus export');
-const status = routes.get('GET /api/view/status');
-const start = routes.get('POST /api/view/start');
-const stop = routes.get('POST /api/view/stop');
+            self.assertFalse(json.loads(self.cli("view-status", *args).stdout)["running"])
+            self.assertTrue(json.loads(self.cli("view-start", *args).stdout)["running"])
+            self.assertTrue(pidfile.is_file())
+            self.assertTrue((self.base / "claude_view.log").is_file())
+            status = json.loads(self.cli("view-status", *args).stdout)
+            self.assertTrue(status["running"] and status["managed"] and status["pid"] > 0)
+            self.assertTrue(json.loads(self.cli("view-start", *args).stdout)["already_running"])
+            self.assertFalse(json.loads(self.cli("view-stop", *args).stdout)["running"])
+            self.assertFalse(json.loads(self.cli("view-status", *args).stdout)["running"])
+            self.assertFalse(pidfile.exists())
+        finally:
+            self.cli("view-stop", *args)
+
+    def test_sidecar_transcript_and_intervention_exports_and_routes(self):
+        self.run_task("sidecar", "CREATE", "--mode", "review")
+        self.write_transcript({"type": "user", "message": {"content": "Hello"}})
+        self.write_transcript({"type": "assistant", "message": {"content": [{"type": "text", "text": "Nested"}]}},
+                              agent="helper-01")
+        folder = self.write_run("custom", status="done", session_id="mock-session", mode="review")
+        alternate = self.tmp / "alternate"
+        alternate.mkdir()
+        folder.rename(alternate / folder.name)
+        self.sidecar(f"""
+const alternate = {json.dumps(str(alternate))};
+assert.equal(typeof monitor.getTranscript, 'function');
+assert.equal(typeof monitor.interveneRun, 'function');
+for (const name of ['getViewStatus', 'startView', 'stopView']) assert.equal(monitor[name], undefined);
+assert.ok([...routes.keys()].every(key => !key.includes('/api/view/')));
+const transcript = routes.get('GET /api/transcript');
+const intervene = routes.get('POST /api/intervene');
 const receipt = routes.get('GET /api/receipt');
-for (const handler of [status, start, stop, receipt]) assert.equal(typeof handler, 'function');
-assert.deepEqual(await monitor.getViewStatus(port), {{port, url, running:false, managed:false, pid:null}});
-assert.equal((await status({{port: '70000'}})).status, 400);
-assert.equal((await start({{port: null}})).status, 400);
-assert.equal((await stop({{port: true}})).status, 400);
+for (const handler of [transcript, intervene, receipt]) assert.equal(typeof handler, 'function');
 assert.equal((await receipt({{task: 'sidecar'}})).gate_verdict, 'pass');
 const generation = String(monitor.listRuns()[0].started_at);
 for (const route of ['receipt', 'diff', 'events']) {{
@@ -683,17 +993,21 @@ for (const route of ['receipt', 'diff', 'events']) {{
 }}
 assert.equal((await receipt({{task: 'missing'}})).status, 404);
 assert.equal((await receipt({{task: '..'}})).status, 400);
-assert.equal((await start({{port}})).running, true);
-const running = await status({{port: String(port)}});
-assert.equal(running.url, url);
-assert.ok(running.running && running.managed && running.pid > 0);
-assert.equal((await monitor.startView(port)).already_running, true);
-assert.equal((await stop({{port}})).running, false);
-assert.equal((await monitor.getViewStatus(port)).running, false);
-assert.equal((await monitor.stopView(port)).ok, true);
+const transcriptResponse = await transcript({{task: 'sidecar'}});
+assert.equal(transcriptResponse.status, 200);
+assert.match(transcriptResponse.headers['Cache-Control'], /no-store/);
+assert.equal(JSON.parse(transcriptResponse.body).items[0].text, 'Hello');
+assert.equal((await monitor.getTranscript('custom', 'helper-01', alternate)).items[0].text, 'Nested');
+assert.equal((await transcript({{task: 'sidecar', agent:'../bad'}})).status, 400);
+assert.equal((await transcript({{task: 'sidecar', agent:'missing'}})).status, 404);
+assert.equal((await intervene({{task: 'sidecar', prompt: ' ', interrupt: false}})).status, 400);
+assert.equal((await intervene({{task: 'missing', prompt: 'Continue'}})).status, 404);
+assert.equal(JSON.parse((await intervene({{task: 'sidecar', prompt:'Review again'}})).body).mode, 'followup');
+assert.equal((await monitor.interveneRun('custom', '--literal stdin prompt', true, alternate)).mode, 'interrupt');
 """, register_routes=True)
-        finally:
-            self.cli("view-stop", "--port", str(port))
+        self.assertTrue(self.wait_receipt("sidecar")["human_intervened"])
+        self.runs = alternate
+        self.assertEqual(self.wait_receipt("custom", custom_root=True)["human_interventions"][0]["prompt"], "--literal stdin prompt")
 
     def test_sidecar_stop_does_not_signal_pid_from_disk_or_relabel_finished_run(self):
         with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True) as other:
@@ -729,7 +1043,7 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
                                 capture_output=True, text=True, check=True, timeout=3)
         self.assertLess(time.monotonic() - start, 1.0)
         message = json.loads(result.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertTrue(message.startswith("[cc-delegate v3.0.0] ready | "), message)
+        self.assertTrue(message.startswith("[cc-delegate v3.1.0] ready | "), message)
         self.assertIn("active=1 | resumable=1", message)
         for secret in (SECRET, "env-secret-value", "settings-model-secret", "private-task-name", "private-session-id",
                        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
@@ -747,12 +1061,79 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
 
     def test_v3_metadata_and_skill_contract(self):
         plugin = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["version"], "3.0.0")
+        self.assertEqual(plugin["version"], "3.1.0")
         _, frontmatter, body = (ROOT / "skills/cc-delegate/SKILL.md").read_text(encoding="utf-8").split("---\n", 2)
-        self.assertIn('  version: "3.0.0"', frontmatter)
+        self.assertIn('  version: "3.1.0"', frontmatter)
         self.assertIn("compatibility:", frontmatter)
-        for required in ("cc_start", "cc_receipt", "cc_diff", "--model", "--effort", "## Examples", "## Troubleshooting"):
+        for required in ("cc_start", "cc_receipt", "cc_diff", "--model", "--effort", "## Examples", "## Troubleshooting",
+                         "claude-agent steer", "human_interventions"):
             self.assertIn(required, body)
+        self.assertNotIn("claude-view", body)
+        hook_source = HOOK.read_text(encoding="utf-8")
+        self.assertIn("v3.1.0", hook_source)
+        rules = (ROOT / "rules/AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("human_interventions", rules)
+
+    def test_watchdog_idle_liveness_ignores_persistent_child_processes(self):
+        # Persistent MCP/LSP children must not prove liveness while waiting on the LLM.
+        project = self.home / ".claude/projects/workspace"
+        project.mkdir(parents=True)
+        jsonl = project / "mock-session.jsonl"
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            probe = runner.check_claude_liveness
+            self.assertEqual(probe(os.getpid(), str(self.cwd), "")[:1], (False,))
+            script = "import subprocess, time; subprocess.Popen(['sleep', '9']); time.sleep(8)"
+            with subprocess.Popen([sys.executable, "-c", script], start_new_session=True) as parent:
+                try:
+                    for _ in range(50):
+                        res = subprocess.run(["pgrep", "-P", str(parent.pid)], capture_output=True, text=True)
+                        if res.stdout.strip():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(res.stdout.strip(), "fixture did not spawn a child process")
+                    idle, _ = probe(parent.pid, str(self.cwd), "", in_flight=False)
+                    self.assertFalse(idle, "persistent child processes must not prove idle liveness")
+                    busy, reason = probe(parent.pid, str(self.cwd), "", in_flight=True)
+                    self.assertTrue(busy)
+                    self.assertIn("子进程", reason)
+                finally:
+                    if parent.poll() is None:
+                        parent.terminate()
+            jsonl.write_text('{"type":"user","message":{"content":"hi"}}\n')
+            for expected, in_flight in ((True, False), (True, True)):
+                alive, reason = probe(999999999, str(self.cwd), "mock-session", in_flight=in_flight)
+                self.assertEqual((alive, "会话记录" in reason), (expected, True))
+            jsonl.unlink()
+            self.assertFalse(probe(999999999, str(self.cwd), "mock-session", in_flight=True)[0])
+
+    def test_steer_preserves_dont_ask_and_allowed_tools(self):
+        data = self.run_task("perms", "CREATE", "--dont-ask", "--allowed-tools", "Read,Bash(git status:*)",
+                             "--scope", "result.txt")
+        self.assertEqual((data["status"], data["gate_verdict"]), ("done", "pass"))
+        state = self.read("perms", "state.json")
+        self.assertEqual((state["dont_ask"], state["allowed_tools"]), (True, "Read,Bash(git status:*)"))
+        response = self.cli("steer", "perms", "--runs-root", str(self.runs), "-", input="CREATE BIG as corrected")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        receipt = self.wait_receipt("perms")
+        self.assertEqual(receipt["status"], "done")
+        resumed = self.seen()[-1]
+        argv = resumed["argv"]
+        self.assertEqual(argv[argv.index("--resume") + 1], "mock-session")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], "Read,Bash(git status:*)")
+        self.assertNotIn("--model", argv)
+        self.assertNotIn("--effort", argv)
+        self.assertIn("[Human Intervention]\nCREATE BIG as corrected", resumed["prompt"])
+        (self.cwd / "result.txt").unlink()
+        plain = self.run_task("perms-plain", "CREATE", "--scope", "result.txt")
+        self.assertEqual(plain["status"], "done")
+        self.assertEqual(self.read("perms-plain", "state.json")["allowed_tools"], "")
+        response = self.cli("steer", "perms-plain", "--runs-root", str(self.runs), "-", input="CREATE BIG once more")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        self.wait_receipt("perms-plain")
+        plain_argv = self.seen()[-1]["argv"]
+        self.assertNotIn("--allowedTools", plain_argv)
+        self.assertNotEqual(plain_argv[plain_argv.index("--permission-mode") + 1], "dontAsk")
 
     def rpc(self, *messages):
         # Use the production server unchanged, with an allowlisted runner at
@@ -775,10 +1156,34 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
     def call(self, tool, **args):
         return self.rpc({"method": "tools/call", "id": 1, "params": {"name": tool, "arguments": args}})[1]
 
+    def test_mcp_surfaces_interventions_in_pending_status_receipts_and_runs(self):
+        expected = {"ts": 123, "mode": "followup", "prompt": "Check the scope"}
+        folder = self.write_run("mcp-human", status="running", mode="review", session_id="mock-session",
+                                last_action="🌍" * 3000)
+        (folder / "interventions.json").write_text(json.dumps([
+            {**expected, "id": "i1", "session_id": "mock-session"},
+        ]))
+
+        def body(tool, **args):
+            result = self.call(tool, task="mcp-human", **args)
+            self.assertFalse(result.get("isError"), result)
+            return json.loads(result["content"][0]["text"])
+
+        pending = body("cc_receipt")
+        self.assertEqual((pending["ready"], pending["humanIntervened"], pending["interventionsCount"]), (False, True, 1))
+        status = body("cc_status")["runs"][0]
+        self.assertEqual((status["humanIntervened"], status["interventionsCount"]), (True, 1))
+        run = body("cc_run", cwd=str(self.cwd), prompt="Review", resume=True, mode="review")
+        self.assertEqual((run["humanIntervened"], run["humanInterventions"]), (True, [expected]))
+        receipt = body("cc_receipt")
+        self.assertEqual((receipt["humanIntervened"], receipt["interventionsCount"], receipt["human_interventions"]),
+                         (True, 1, [expected]))
+        self.assertEqual(body("cc_status")["runs"][0]["interventionsCount"], 1)
+
     def test_mcp_six_tools_and_result_contracts(self):
         info = self.rpc({"method": "initialize", "id": 1, "params": {"protocolVersion": "2024-11-05"}},
                         {"method": "notifications/initialized"}, {"method": "tools/list", "id": 2})
-        self.assertEqual(info[1]["serverInfo"]["version"], "3.0.0")
+        self.assertEqual(info[1]["serverInfo"]["version"], "3.1.0")
         names = {tool["name"]: tool["inputSchema"] for tool in info[2]["tools"]}
         self.assertEqual(set(names), {"cc_start", "cc_receipt", "cc_run", "cc_status", "cc_stop", "cc_diff"})
         for schema in names.values():

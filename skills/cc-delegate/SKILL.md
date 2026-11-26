@@ -1,9 +1,9 @@
 ---
 name: cc-delegate
 description: Use when Antigravity needs to delegate substantial local coding, refactoring, test or build fixes, or cross-model code review to Claude Code, or when the user mentions claude-agent. Triggers include 写代码, 实现功能, 重构, 写单测, 跑测试, 修报错, and 交叉 review.
-compatibility: Requires local Claude Code CLI 2.1+, Node.js 20+, Python 3.12+, and macOS or Linux. On-demand claude-view requires npx; Git is recommended for diff acceptance.
+compatibility: Requires local Claude Code CLI 2.1+, Node.js 20+, Python 3.12+, and macOS or Linux. Git is recommended for diff acceptance.
 metadata:
-  version: "3.0.0"
+  version: "3.1.0"
   category: productivity
 ---
 
@@ -17,8 +17,8 @@ Antigravity owns design, task breakdown, and final acceptance. Local Claude Code
 2. **Start.** Use `cc:cc_start` for work expected to exceed two minutes. Its acknowledgement is not a completion signal. Use `cc:cc_run` for quick work or read-only reviews; choose `mode: "auto"` for implementation and `mode: "review"` for read-only review. The local Claude Code environment still supplies its plugins, skills, and agents; use `omc` or `agent` only when relevant.
 3. **Monitor.** Use `cc:cc_status` or 「Claude 监控」 for the current action and watchdog state. The zero-token watchdog detects stalls and repeated tool failures without another model call. Use `cc:cc_stop` to interrupt a run.
 4. **Apply the gate.** The deterministic anti-gaming gate checks the diff and runs each `verify` command independently. Never skip, weaken, comment out, or delete existing tests, or leave stubs. Repairable failures can trigger one automatic `--resume` repair by default (`autoFixMax: 1`); tampering and thrashing escalate without repair. With `autoReview` enabled (the `cc_start` default), a passing or warning implementation diff over 200 changed lines gets a fresh-context, read-only adversarial review.
-5. **Accept.** Collect `cc:cc_receipt` and inspect `cc:cc_diff` against the contract. Check command exit codes and anti-gaming flags; resolve `WARN` findings and escalate `FAIL` or `ESCALATE` with evidence. Neither a green test nor a `PASS` receipt replaces diff review.
-6. **Inspect on demand.** Use 「打开 claude-view」 in 「Claude 监控」 or run `claude-agent view-start`. The viewer is not started by task delegation; use `claude-agent view-status` and `claude-agent view-stop` to check or stop it. Its default URL is `http://127.0.0.1:47892`.
+5. **Accept.** Collect `cc:cc_receipt` and inspect `cc:cc_diff` against the contract. Check command exit codes and anti-gaming flags; resolve `WARN` findings and escalate `FAIL` or `ESCALATE` with evidence. Neither a green test nor a `PASS` receipt replaces diff review. When `human_intervened` is `true`, the `human_interventions` entries are the user's latest direct adjustments and take precedence over any conflicting earlier acceptance criteria.
+6. **Inspect and steer.** The 「Claude 监控」 dashboard's default `对话流` tab renders the session transcript natively (user prompts, thinking, tool calls, diffs, nested subagents). Its bottom intervention bar posts a follow-up question when idle (`claude --resume` equivalent) or interrupts and corrects a running task; each intervention is persisted in `receipt.json` under `human_interventions`, so acceptance never loses the context. CLI fallback: `claude-agent transcript <task>` and `claude-agent steer <task> [--interrupt] <prompt>`.
 
 ## Boundaries
 
@@ -60,5 +60,4 @@ claude-agent diff cache-eviction
 - **Receipt not ready:** Check `cc:cc_status` or `claude-agent tail <task> -f`; the receipt is written after verification and any review finish.
 - **Stalled (exit 124):** Inspect the last substantive action and diff before resuming. Idle and tool watchdogs default to 600 seconds; watchdog retries default to zero.
 - **Verification failed:** Read the failing command, exit code, and output tail in the receipt. Do not rerun with a weaker command or accept a changed test solely because it passes.
-- **No native sidebar:** Use `claude-agent ui --no-open` and open its loopback URL manually. If the receipt or view endpoints return 404 after an upgrade, restart the standalone server with `claude-agent ui-stop` followed by `claude-agent ui --no-open` (use the same `--port` if customized).
-- **claude-view fails to start:** Check `claude-agent view-status` and `claude_view.log` in the plugin's sidecar data directory.
+- **No native sidebar:** Use `claude-agent ui --no-open` and open its loopback URL manually. If the receipt or transcript endpoints return 404 after an upgrade, restart the standalone server with `claude-agent ui-stop` followed by `claude-agent ui --no-open` (use the same `--port` if customized).

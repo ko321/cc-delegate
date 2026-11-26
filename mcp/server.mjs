@@ -99,8 +99,21 @@ function textResult(payload, isError = false) {
   return { isError, content: [{ type: 'text', text }] };
 }
 
+function interventionFields(data) {
+  const humanInterventions = Array.isArray(data.human_interventions) ? data.human_interventions : [];
+  return { humanIntervened: Boolean(data.human_intervened), interventionsCount: humanInterventions.length, humanInterventions };
+}
+
+function readInterventionFields(runDir, data) {
+  if (Array.isArray(data.human_interventions) && data.human_intervened) return interventionFields(data);
+  const history = readJsonSafe(path.join(runDir, 'interventions.json'));
+  const records = Array.isArray(history) ? history.filter(record => typeof record?.prompt === 'string').slice(-5) : [];
+  return interventionFields(records.length ? { human_intervened: true, human_interventions: records } : data);
+}
+
 function gateFields(data = {}) {
   return {
+    ...interventionFields(data),
     gateVerdict: data.gate_verdict ?? null,
     flags: data.flags ?? [],
     verifyResults: data.verify_results ?? [],
@@ -116,13 +129,15 @@ function handleCcReceipt(args) {
   const runDir = path.join(RUNS_ROOT, task);
   const receipt = readJsonSafe(path.join(runDir, 'receipt.json'));
   if (receipt) {
-    const text = JSON.stringify(receipt);
+    const { humanIntervened, interventionsCount } = interventionFields(receipt);
+    const text = JSON.stringify({ ...receipt, humanIntervened, interventionsCount });
     return text.length <= 3072 ? textResult(text) : textResult('Receipt exceeds 3072 characters', true);
   }
   const st = readJsonSafe(path.join(runDir, 'state.json'));
   if (!st) return textResult(`Run not found: ${task}`, true);
+  const { humanIntervened, interventionsCount } = readInterventionFields(runDir, st);
   const pending = { status: st.status, task, ready: false, lastAction: clampStr(st.last_action, 2500),
-    message: 'Receipt not generated yet; check cc_status' };
+    humanIntervened, interventionsCount, message: 'Receipt not generated yet; check cc_status' };
   if (JSON.stringify(pending).length > 3072) pending.lastAction = clampStr(pending.lastAction, 400);
   const text = JSON.stringify(pending);
   return text.length <= 3072 ? textResult(text) : textResult('Pending receipt exceeds 3072 characters', true);
@@ -150,8 +165,11 @@ function loadRuns(taskFilter) {
     if (filterSlug && name !== filterSlug) continue;
     const st = readJsonSafe(path.join(RUNS_ROOT, name, 'state.json'));
     if (st) {
-      const receipt = readJsonSafe(path.join(RUNS_ROOT, name, 'receipt.json'), {});
-      const { gateVerdict, flags, autoFixUsed, diffLines, verifyResults } = gateFields({ ...receipt, ...st });
+      const runDir = path.join(RUNS_ROOT, name);
+      const receipt = readJsonSafe(path.join(runDir, 'receipt.json'), {});
+      const data = { ...receipt, ...st };
+      const { gateVerdict, flags, autoFixUsed, diffLines, verifyResults } = gateFields(data);
+      const { humanIntervened, interventionsCount } = readInterventionFields(runDir, data);
       runs.push({
         task: st.task,
         status: st.status,
@@ -169,6 +187,8 @@ function loadRuns(taskFilter) {
         autoFixUsed,
         diffLines,
         verifyPassed: verifyResults.length ? verifyResults.every(check => check.passed) : null,
+        humanIntervened,
+        interventionsCount,
       });
     }
   }
@@ -330,7 +350,7 @@ async function handleRequest(req) {
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'cc-delegate-mcp', version: '3.0.0' },
+        serverInfo: { name: 'cc-delegate-mcp', version: '3.1.0' },
       },
     });
     return;

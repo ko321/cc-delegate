@@ -50,7 +50,7 @@ function main() {
     }
 
     // Inject only counts, not settings values, task names or session IDs.
-    const msg = `[cc-delegate v3.0.0] ready | active=${activeCount} | resumable=${resumableCount}${partial ? ' | scan=partial; use cc_status' : ''}`;
+    const msg = `[cc-delegate v3.1.0] ready | active=${activeCount} | resumable=${resumableCount}${partial ? ' | scan=partial; use cc_status' : ''}`;
     process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: msg } }] }) + '\n');
   } catch {
     process.stdout.write('{}\n');

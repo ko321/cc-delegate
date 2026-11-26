@@ -23,17 +23,17 @@
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
+  html { scrollbar-color: var(--border) var(--bg); }
   body {
-    margin: 0; color: var(--text); background: var(--bg);
+    margin: 0; color: var(--text); background: var(--bg); padding-bottom: 150px;
     font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
   }
-  h1, h2, h3, p, pre, dl, dd { margin: 0; }
+  h1, h2, h3, h4, p, pre, dl, dd { margin: 0; }
   h1 { font-size: 15px; }
-  h2 { font-size: 18px; }
-  h3 { font-size: 14px; }
+  h2 { font-size: 17px; }
+  h3 { font-size: 13px; }
   code, pre, .mono { font-family: var(--mono); }
   code, pre { overflow-wrap: anywhere; }
-  a { color: var(--blue); }
   button {
     color: var(--text); background: var(--raised); border: 1px solid var(--border);
     border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer;
@@ -47,15 +47,11 @@
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .spread { justify-content: space-between; }
   .topbar {
-    position: sticky; top: 0; z-index: 1; padding: 10px 16px;
+    position: sticky; top: 0; z-index: 2; padding: 10px 16px;
     background: var(--panel); border-bottom: 1px solid var(--border);
   }
-  .view-state { color: var(--muted); font-size: 12px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-  .view-state.running .dot { color: var(--green); }
-  .view-state.starting .dot { color: var(--amber); }
   .notice { color: var(--amber); font-size: 12px; overflow-wrap: anywhere; }
-  .view-widget a, .view-widget button, .run-actions button { font-size: 12px; }
+  .run-actions button { font-size: 12px; }
 
   .layout { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); min-height: calc(100vh - 56px); }
   .sidebar { padding: 12px; background: var(--panel); border-right: 1px solid var(--border); min-width: 0; }
@@ -76,32 +72,38 @@
   main { width: 100%; max-width: 1120px; min-width: 0; padding: 16px; }
   #sel-title, #sel-cwd { overflow-wrap: anywhere; }
   #sel-cwd { color: var(--muted); font-size: 12px; margin: 3px 0 8px; }
-  .hero-card, .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-  .hero-card, .tabs, .tab-panel { margin-top: 12px; }
-  .hero-card > section:not([hidden]) { margin-top: 12px; }
-  .hero-card h3 { color: var(--muted); }
-  #hero-action { font-weight: 600; overflow-wrap: anywhere; }
-  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; margin-top: 8px; }
-  .metrics dt { color: var(--muted); font-size: 12px; }
-  .metrics dd { font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
-  .watchdog { margin-top: 8px; font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
-  progress { width: 100%; height: 7px; accent-color: var(--blue); }
-  .evidence-block { border-top: 1px solid var(--border); padding-top: 10px; }
-  .check, .flag { padding: 7px 0; }
-  .check + .check, .flag + .flag { border-top: 1px solid var(--border); }
-  .check summary, .event summary { cursor: pointer; }
-  .check code, .flag p, #review-summary { overflow-wrap: anywhere; }
-  #review-summary { white-space: pre-wrap; }
-  .output {
-    margin-top: 6px; padding: 8px; max-height: 260px; overflow: auto;
-    background: var(--bg); border-radius: 6px; white-space: pre-wrap; font-size: 12px;
+  .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .tabs, .tab-panel { margin-top: 12px; }
+
+  .gate-strip {
+    margin-top: 12px; padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; font-size: 12px;
   }
+  .gate-strip .strip-label { color: var(--muted); font-weight: 600; }
+  #strip-action { flex-basis: 100%; overflow-wrap: anywhere; color: var(--muted); }
+  #strip-action strong { color: var(--text); font-weight: 600; }
+  .chip { border-radius: 4px; padding: 1px 7px; font: 600 11px/1.7 var(--mono); border: 1px solid var(--border); }
+  .chip-pass { color: var(--green); border-color: rgb(52 211 153 / 40%); }
+  .chip-fail { color: var(--rose); border-color: rgb(251 113 133 / 40%); }
+  .chip-warn { color: var(--amber); border-color: rgb(251 191 36 / 40%); }
+  .chip-flag { color: var(--purple); border-color: rgb(167 139 250 / 40%); }
+  .chip-muted { color: var(--muted); }
+
   .tabs { border-bottom: 1px solid var(--border); padding-bottom: 6px; }
   .tab, .pill { background: transparent; color: var(--muted); font-size: 12px; }
   .tab[aria-selected="true"], .pill[aria-pressed="true"] { color: var(--blue); border-color: var(--blue); background: var(--raised); }
   .tab-panel h3 + p, .tab-panel h3 + ul { margin-top: 6px; }
   .tab-panel ul { overflow-wrap: anywhere; padding-left: 22px; }
   .tab-panel h3:not(:first-child) { margin-top: 12px; }
+  .output {
+    margin-top: 6px; padding: 8px; max-height: 260px; overflow: auto;
+    background: var(--bg); border-radius: 6px; white-space: pre-wrap; font-size: 12px;
+  }
+  .check, .flag { padding: 7px 0; }
+  .check + .check, .flag + .flag { border-top: 1px solid var(--border); }
+  .check summary, .event summary, details.flow-details > summary { cursor: pointer; }
+  .check code, .flag p, #review-summary { overflow-wrap: anywhere; }
+  #review-summary { white-space: pre-wrap; }
   #diff-body { max-height: 65vh; }
   .diff-line { display: block; min-height: 1.5em; }
   .diff-add { color: var(--green); background: rgb(52 211 153 / 8%); }
@@ -112,26 +114,102 @@
   .event { padding: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
   .event time { font: 11px var(--mono); color: var(--muted); }
   label { color: var(--muted); font-size: 12px; }
+
+  /* 对话流 */
+  #flow { display: grid; gap: 10px; margin-top: 12px; align-content: start; }
+  .flow-item { min-width: 0; }
+  .flow-time { font: 10px/1 var(--mono); color: var(--muted); margin-left: 6px; }
+  .bubble-user {
+    padding: 9px 12px; border-radius: 8px; border: 1px solid rgb(96 165 250 / 30%);
+    background: rgb(96 165 250 / 7%);
+  }
+  .bubble-user.intervention { border-color: rgb(251 191 36 / 45%); background: rgb(251 191 36 / 7%); }
+  .bubble-label { font-size: 11px; font-weight: 700; color: var(--blue); margin-bottom: 4px; }
+  .bubble-user.intervention .bubble-label { color: var(--amber); }
+  .bubble-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+  .bubble-assistant {
+    padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel);
+    overflow-wrap: anywhere; font-size: 13px;
+  }
+  .bubble-assistant .md-code {
+    margin: 6px 0; padding: 8px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; overflow: auto; max-height: 320px; font-size: 12px; white-space: pre;
+  }
+  .bubble-assistant .md-inline { background: var(--bg); border-radius: 4px; padding: 0 4px; font-size: 12px; }
+  .bubble-assistant .md-h { margin: 8px 0 2px; font-size: 14px; }
+  .bubble-assistant h4.md-h { font-size: 13px; }
+  .bubble-assistant p { margin: 4px 0; }
+  .bubble-assistant ul, .bubble-assistant ol { margin: 4px 0; padding-left: 22px; }
+  details.flow-details {
+    border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 0;
+  }
+  details.flow-details > summary { padding: 8px 10px; list-style-position: inside; overflow-wrap: anywhere; }
+  details.flow-details > .details-body { padding: 0 10px 10px; }
+  .thinking-body {
+    white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; color: var(--muted);
+    max-height: 300px; overflow: auto; background: var(--bg); border-radius: 6px; padding: 8px;
+  }
+  .tool-card {
+    border: 1px solid var(--border); border-left-width: 3px; border-radius: 6px;
+    background: var(--panel); padding: 8px 10px; min-width: 0;
+  }
+  .tool-card.tone-ok { border-left-color: var(--green); }
+  .tool-card.tone-err { border-left-color: var(--rose); }
+  .tool-card.tone-run { border-left-color: var(--blue); }
+  .tool-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+  .tool-head .tool-summary { overflow-wrap: anywhere; color: var(--muted); }
+  .tool-file { font-family: var(--mono); font-size: 12px; color: var(--purple); overflow-wrap: anywhere; }
+  .tool-cmd {
+    margin-top: 6px; padding: 6px 8px; background: var(--bg); border-radius: 5px;
+    font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .tool-pre {
+    margin-top: 6px; padding: 8px; max-height: 300px; overflow: auto; background: var(--bg);
+    border-radius: 6px; white-space: pre-wrap; font-size: 12px;
+  }
+  .edit-diff { margin-top: 6px; background: var(--bg); border-radius: 6px; padding: 6px 0; overflow: auto; max-height: 340px; }
+  .edit-diff .dline { display: block; padding: 0 8px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.4em; }
+  .edit-diff .d-add { color: var(--green); background: rgb(52 211 153 / 9%); }
+  .edit-diff .d-del { color: var(--rose); background: rgb(251 113 133 / 9%); }
+  .edit-diff .d-same { color: var(--muted); }
+  .subagent-body { margin-top: 8px; border-left: 2px solid var(--purple); padding-left: 10px; display: grid; gap: 8px; }
+  .subagent-status { font-size: 12px; color: var(--muted); padding: 4px 0; }
+  .turn-group { display: grid; gap: 8px; }
+  .truncated-note { font-size: 12px; color: var(--amber); }
+
+  .intervene-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 3;
+    background: var(--panel); border-top: 1px solid var(--border); padding: 10px 16px 8px;
+  }
+  .intervene-grid { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 0; }
+  .intervene-main { max-width: 1120px; min-width: 0; padding: 0 0 0 0; }
+  @media (min-width: 681px) { .intervene-main { padding-left: 0; } }
+  .intervene-row { display: flex; gap: 8px; align-items: stretch; }
+  #intervene-input {
+    flex: 1; resize: vertical; min-height: 42px; max-height: 130px; padding: 8px 10px;
+    color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font: inherit;
+  }
+  #intervene-input:focus-visible { outline: 2px solid var(--blue); outline-offset: 0; border-color: var(--blue); }
+  #intervene-send { align-self: flex-end; white-space: nowrap; }
+  #intervene-send.interrupt { color: var(--rose); border-color: rgb(251 113 133 / 50%); }
+  .intervene-caption { margin-top: 4px; font-size: 11px; color: var(--muted); }
+  #intervene-feedback { font-size: 11px; margin-top: 2px; min-height: 1em; }
+
   @media (max-width: 680px) {
+    body { padding-bottom: 190px; }
     .layout { display: block; }
     .sidebar { border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 10px; }
     .runs-list { flex-direction: row; overflow-x: auto; padding: 4px; margin: 2px -4px -4px; }
     .run-card { flex: 0 0 165px; }
     .topbar, main { padding: 10px; }
-    #view-status { flex-basis: 100%; }
+    .intervene-grid { display: block; }
   }
 </style>
 </head>
 <body>
 <header class="topbar row spread">
   <h1>Claude 监控 · CC Delegate</h1>
-  <div class="view-widget row">
-    <span class="view-state row" id="view-status" role="status"><span class="dot" aria-hidden="true"></span><span id="view-status-text">claude-view · 47892 · 检查中</span></span>
-    <button type="button" id="view-start">打开 claude-view</button>
-    <a id="view-link" href="http://127.0.0.1:47892" target="_blank" rel="noopener noreferrer" hidden>在浏览器中打开 ↗</a>
-    <button type="button" id="view-stop" class="danger" hidden>停止 view</button>
-    <span id="view-feedback" class="notice" role="status"></span>
-  </div>
+  <span class="muted" style="font-size:12px">单会话原生对话流 · 上下文同步插话</span>
 </header>
 <div class="layout">
   <aside class="sidebar">
@@ -140,7 +218,7 @@
   </aside>
   <main>
     <p class="notice" id="poll-error" role="status"></p>
-    <p class="empty" id="no-run">选择任务查看验收门禁与执行进度。</p>
+    <p class="empty" id="no-run">选择任务查看对话流、验收门禁与执行进度。</p>
     <div id="selected-run" hidden>
       <header>
         <h2 id="sel-title" class="mono"></h2>
@@ -148,40 +226,32 @@
         <div class="row spread">
           <div class="row" id="sel-badges"></div>
           <div class="row run-actions">
-            <button type="button" id="copy-resume" disabled>复制 <code>claude --resume</code></button>
+            <button type="button" id="copy-resume" disabled>复制 claude --resume</button>
             <button type="button" id="btn-stop" class="danger" hidden>停止任务</button>
           </div>
         </div>
         <p id="run-feedback" class="notice" role="status"></p>
       </header>
-      <section class="hero-card" aria-labelledby="hero-title">
-        <h2 id="hero-title">验收门禁与当前状态</h2>
-        <section id="live-status">
-          <h3>当前正在做什么</h3>
-          <p id="hero-action"></p>
-          <dl class="metrics">
-            <div><dt>执行耗时</dt><dd id="elapsed"></dd></div>
-            <div><dt>轮次 / 重试</dt><dd id="turns"></dd></div>
-            <div><dt>预估费用</dt><dd id="cost"></dd></div>
-            <div><dt>当前模型</dt><dd id="model"></dd></div>
-          </dl>
-          <div class="watchdog" id="watchdog" hidden>
-            <div id="watchdog-text" class="muted"></div>
-            <progress id="watchdog-progress" value="0" max="100" aria-label="看门狗空闲进度"></progress>
-          </div>
-        </section>
-        <section class="evidence-block" id="gate-evidence" hidden></section>
+      <section class="gate-strip" aria-label="验收门禁摘要">
+        <span class="strip-label">验收门禁</span>
+        <span id="strip-pills" class="row"></span>
+        <p id="strip-action"></p>
       </section>
       <nav class="tabs row" id="tabs" role="tablist" aria-label="任务证据">
-        <button type="button" class="tab" role="tab" id="tab-gate" aria-controls="pane-gate" aria-selected="true" data-tab="gate">门禁详情</button>
-        <button type="button" class="tab" role="tab" id="tab-diff" aria-controls="pane-diff" aria-selected="false" data-tab="diff" tabindex="-1">行内 Diff</button>
-        <button type="button" class="tab" role="tab" id="tab-events" aria-controls="pane-events" aria-selected="false" data-tab="events" tabindex="-1">精简事件流</button>
+        <button type="button" class="tab" role="tab" id="tab-flow" aria-controls="pane-flow" aria-selected="true" data-tab="flow">对话流</button>
+        <button type="button" class="tab" role="tab" id="tab-diff" aria-controls="pane-diff" aria-selected="false" data-tab="diff" tabindex="-1">行内总 Diff</button>
+        <button type="button" class="tab" role="tab" id="tab-gate" aria-controls="pane-gate" aria-selected="false" data-tab="gate" tabindex="-1">门禁详情</button>
+        <button type="button" class="tab" role="tab" id="tab-events" aria-controls="pane-events" aria-selected="false" data-tab="events" tabindex="-1">精简事件</button>
       </nav>
-      <section class="tab-panel box" id="pane-gate" role="tabpanel" aria-labelledby="tab-gate" tabindex="0"></section>
+      <section class="tab-panel" id="pane-flow" role="tabpanel" aria-labelledby="tab-flow" tabindex="0">
+        <p class="notice" id="flow-error" role="status"></p>
+        <div id="flow"></div>
+      </section>
       <section class="tab-panel box" id="pane-diff" role="tabpanel" aria-labelledby="tab-diff" tabindex="0" hidden>
         <div class="row spread"><h3>工作区改动</h3><button type="button" id="refresh-diff">刷新 Diff</button></div>
         <pre class="output" id="diff-body"></pre>
       </section>
+      <section class="tab-panel box" id="pane-gate" role="tabpanel" aria-labelledby="tab-gate" tabindex="0" hidden></section>
       <section class="tab-panel" id="pane-events" role="tabpanel" aria-labelledby="tab-events" tabindex="0" hidden>
         <div class="row spread">
           <div class="row" id="event-filters" aria-label="事件筛选">
@@ -200,9 +270,21 @@
     </div>
   </main>
 </div>
+<footer class="intervene-bar">
+  <div class="intervene-grid">
+    <div aria-hidden="true"></div>
+    <div class="intervene-main">
+      <div class="intervene-row">
+        <textarea id="intervene-input" rows="2" placeholder="给 Claude 补充指令或纠正方向…" aria-label="插话内容"></textarea>
+        <button type="button" id="intervene-send" disabled>继续追问 (--resume)</button>
+      </div>
+      <p id="intervene-feedback" class="notice" role="status"></p>
+      <p class="intervene-caption">插话会自动写入 receipt.json（human_interventions），Antigravity 验收不会丢失上下文。</p>
+    </div>
+  </div>
+</footer>
 <script>
 const SIDECAR_TOKEN = new URLSearchParams(location.search).get('token') || '';
-const VIEW_URL = 'http://127.0.0.1:47892';
 const ACTIVE_STATUSES = new Set(['running', 'waiting_model', 'tool_running', 'retrying']);
 const STATUSES = new Map(Object.entries({
   running: ['运行中', 'blue'], waiting_model: ['等待模型', 'blue'], tool_running: ['执行工具', 'blue'],
@@ -215,12 +297,8 @@ const FLAG_TONES = new Map([['critical', 'rose'], ['hard', 'purple'], ['warn', '
 const $ = id => document.getElementById(id);
 let runs = [];
 let selected = null;
-let tab = 'gate';
+let tab = 'flow';
 let filter = 'all';
-let view = {};
-let viewBusy = false;
-let viewVersion = 0;
-let openWhenReady = false;
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -241,9 +319,10 @@ function gateBadge(run) {
 
 async function api(path, payload) {
   const opts = { cache: 'no-store', signal: AbortSignal.timeout(payload === undefined ? 8000 : 20000) };
+  if (SIDECAR_TOKEN) opts.headers = { 'x-sidecar-token': SIDECAR_TOKEN };
   if (payload !== undefined) {
     opts.method = 'POST';
-    opts.headers = { 'Content-Type': 'application/json', ...(SIDECAR_TOKEN ? { 'x-sidecar-token': SIDECAR_TOKEN } : {}) };
+    opts.headers = { 'Content-Type': 'application/json', ...opts.headers };
     opts.body = JSON.stringify(payload);
   }
   const response = await fetch(path, opts);
@@ -254,67 +333,18 @@ async function api(path, payload) {
   return data;
 }
 
-function renderView() {
-  $('view-status').classList.toggle('running', Boolean(view.running && view.managed));
-  $('view-status').classList.toggle('starting', Boolean(view.starting));
-  let state = '检查中';
-  if (view.running) state = view.managed ? '运行中' : '端口已响应（非托管）';
-  else if (view.starting) state = '启动中';
-  else if (view.unavailable) state = '状态不可用';
-  else if (view.checked) state = '未启动';
-  $('view-status-text').textContent = `claude-view · 47892 · ${state}`;
-  $('view-start').disabled = viewBusy || Boolean(view.starting);
-  $('view-stop').disabled = viewBusy || !view.managed;
-  $('view-stop').hidden = !view.running && !view.managed;
-  $('view-link').hidden = !view.running;
-  if (view.running && openWhenReady) {
-    openWhenReady = false;
-    // Webviews and popup blockers can deny this; the explicit link remains visible.
-    window.open(VIEW_URL, '_blank', 'noopener,noreferrer');
+async function apiText(path) {
+  const response = await fetch(path, {
+    cache: 'no-store', signal: AbortSignal.timeout(8000),
+    headers: SIDECAR_TOKEN ? { 'x-sidecar-token': SIDECAR_TOKEN } : {},
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`;
+    try { message = JSON.parse(text)?.error || message; } catch { /* keep status */ }
+    throw Object.assign(new Error(message), { status: response.status });
   }
-}
-
-async function refreshView() {
-  const version = viewVersion;
-  if (!viewBusy) {
-    try {
-      const status = await api('/api/view/status');
-      if (version === viewVersion) {
-        view = { ...status, checked: true, starting: !status.running && status.managed };
-        if (!view.running && !view.starting) openWhenReady = false;
-        renderView();
-      }
-    } catch {
-      if (version === viewVersion) { view = { unavailable: true }; renderView(); }
-    }
-  }
-  setTimeout(refreshView, 3000);
-}
-
-async function changeView(start) {
-  if (viewBusy) return;
-  viewVersion++;
-  viewBusy = true;
-  openWhenReady = false;
-  $('view-feedback').textContent = start ? '正在启动…' : '正在停止…';
-  renderView();
-  try {
-    const result = await api(start ? '/api/view/start' : '/api/view/stop', {});
-    if (start) {
-      view = { ...result, checked: true, managed: Boolean(result.managed || result.starting) };
-      openWhenReady = Boolean(result.running || result.starting);
-      $('view-feedback').textContent = result.starting ? '首次启动可能需要更久。' : '';
-    } else {
-      const status = await api('/api/view/status');
-      view = { ...status, checked: true, starting: !status.running && status.managed };
-      $('view-feedback').textContent = status.running ? '端口仍在使用，未停止外部进程。' : '';
-    }
-  } catch (err) {
-    $('view-feedback').textContent = `${start ? '启动' : '停止'}失败：${err.message}`;
-  } finally {
-    viewBusy = false;
-    renderView();
-  }
+  return text;
 }
 
 function taskApi(path, task, startedAt) {
@@ -329,18 +359,22 @@ function currentRun() {
 
 function selectRun(run) {
   if (run?.task === selected?.task && run?.started_at === selected?.startedAt) return;
-  selected = run ? { task: run.task, startedAt: run.started_at, events: [], lastSeq: 0 } : null;
+  selected = run ? { task: run.task, startedAt: run.started_at, events: [], lastSeq: 0,
+    transcriptText: '', flowMarkup: '', agentCache: new Map() } : null;
   $('run-feedback').textContent = '';
   $('events-error').textContent = '';
+  $('flow-error').textContent = '';
   $('diff-body').textContent = '';
+  $('flow').innerHTML = '';
   renderTimeline();
   renderSelected(run);
+  if (run) void loadTranscript();
 }
 
 function renderRuns() {
   $('run-count').textContent = `${runs.length} 任务`;
   const markup = runs.map(run => `<button type="button" class="run-card" data-task="${esc(run.task)}" aria-pressed="${run.task === selected?.task}">
-    <span class="run-name mono">${esc(run.task)}</span><span class="row">${statusBadge(run.status)} ${gateBadge(run)}</span>
+    <span class="run-name mono">${esc(run.task)}</span><span class="row">${statusBadge(run.status)} ${gateBadge(run)}${run.human_intervened ? ' ' + badge('已人工介入', 'amber') : ''}</span>
   </button>`).join('') || '<p class="empty">暂无运行记录</p>';
   if (markup !== renderRuns.markup) {
     const focusedTask = document.activeElement?.dataset.task;
@@ -350,43 +384,78 @@ function renderRuns() {
   }
 }
 
-function renderSelected(run) {
-  $('no-run').hidden = Boolean(run);
-  $('selected-run').hidden = !run;
-  if (!run) return;
-  const active = ACTIVE_STATUSES.has(run.status);
-  $('sel-title').textContent = run.task;
-  $('sel-cwd').textContent = run.cwd || '';
-  $('sel-badges').innerHTML = `${statusBadge(run.status)} ${gateBadge(run)} ${badge(run.mode || 'code', 'purple')}`;
-  $('copy-resume').disabled = !resumeCommand(run);
-  $('btn-stop').hidden = !active;
-  $('btn-stop').disabled = Boolean(selected.stopping || selected.stopRequested);
-  $('hero-action').textContent = relativeText(run.last_action || (active ? '准备中…' : STATUSES.get(run.status)?.[0]), run.cwd);
-  const now = Date.now() / 1000;
-  const end = active ? now : (run.updated_at || run.started_at || now);
-  const seconds = Math.max(0, Math.floor(end - (run.started_at || end)));
-  $('elapsed').textContent = `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  $('turns').textContent = `${run.turns || 0} / ${run.retries_used || 0}`;
-  $('cost').textContent = run.cost_usd != null ? `$${Number(run.cost_usd).toFixed(4)}` : '—';
-  $('model').textContent = run.model || '默认配置';
-  $('watchdog').hidden = !active;
-  if (active) {
-    const tools = Object.values(run.in_flight_tools || {});
-    const limit = (tools.length ? run.tool_timeout : run.idle_timeout) || 600;
-    const idle = Math.max(0, Math.floor(now - (run.last_substantive_at || run.started_at || now)));
-    $('watchdog-progress').value = Math.min(100, 100 * idle / limit);
-    $('watchdog-text').textContent = `看门狗 · 无新输出 ${idle}s / ${limit}s · 心跳 ${run.ping_count || 0}${tools.length ? ' · ' + tools.join(', ') : ''}`;
-  }
-  renderGate(run);
+function resumeCommand(run) {
+  const sid = run?.session_id || '';
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(sid) ? `claude --resume ${sid}` : '';
 }
 
 function relativeText(text, cwd) {
   return cwd ? String(text || '').split(cwd.replace(/\/+$/, '') + '/').join('') : String(text || '');
 }
 
-function resumeCommand(run) {
-  const sid = run?.session_id || '';
-  return /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(sid) ? `claude --resume ${sid}` : '';
+function renderSelected(run) {
+  $('no-run').hidden = Boolean(run);
+  $('selected-run').hidden = !run;
+  updateInterveneBar(run);
+  if (!run) return;
+  const active = ACTIVE_STATUSES.has(run.status);
+  $('sel-title').textContent = run.task;
+  $('sel-cwd').textContent = run.cwd || '';
+  const cmd = resumeCommand(run);
+  $('copy-resume').innerHTML = cmd ? `复制 <code>${esc(cmd)}</code>` : '复制 claude --resume';
+  $('copy-resume').disabled = !cmd;
+  $('btn-stop').hidden = !active;
+  $('btn-stop').disabled = Boolean(selected.stopping || selected.stopRequested);
+  const interventionBadge = run.human_intervened ? ` ${badge('已人工介入', 'amber')}` : '';
+  $('sel-badges').innerHTML = `${statusBadge(run.status)} ${gateBadge(run)} ${badge(run.mode || 'code', 'purple')}${interventionBadge}`;
+  renderStrip(run);
+  renderGate(run);
+}
+
+function renderStrip(run) {
+  const active = ACTIVE_STATUSES.has(run.status);
+  const receipt = selected?.receipt;
+  const data = { ...receipt, ...run };
+  const pills = [];
+  const checks = data.verify_results || [];
+  if (checks.length) {
+    const passed = checks.filter(check => check.passed).length;
+    const cls = passed === checks.length ? 'chip-pass' : 'chip-fail';
+    const mark = passed === checks.length ? '✓' : '✗';
+    pills.push(`<span class="chip ${cls}">${mark} 验收命令 ${passed}/${checks.length}</span>`);
+  } else if (!active) {
+    pills.push('<span class="chip chip-muted">无验收命令</span>');
+  }
+  for (const flag of data.flags || []) {
+    pills.push(`<span class="chip ${flag.severity === 'warn' ? 'chip-warn' : 'chip-flag'}" title="${esc(flag.message || '')}">⚑ ${esc(flag.code)}</span>`);
+  }
+  if ((data.auto_fix_used || 0) > 0) pills.push(`<span class="chip chip-warn">自动修复 ×${esc(data.auto_fix_used)}</span>`);
+  if (data.review_summary) {
+    const concerns = String(data.review_summary).startsWith('CONCERNS:');
+    pills.push(`<span class="chip ${concerns ? 'chip-warn' : 'chip-pass'}">${concerns ? '复核有顾虑' : '复核通过'}</span>`);
+  } else if (data.review_recommended) {
+    pills.push('<span class="chip chip-muted">建议人工复核</span>');
+  }
+  const html = pills.join('');
+  if (html !== renderStrip.pills) { $('strip-pills').innerHTML = html; renderStrip.pills = html; }
+  const lines = data.diff_lines;
+  const stats = lines && lines.total ? ` · 改动 ${esc(lines.total)} 行（+${esc(lines.added)}/−${esc(lines.deleted)}）` : '';
+  const action = active
+    ? relativeText(run.last_action || '准备中…', run.cwd)
+    : `已结束 · ${STATUSES.get(run.status)?.[0] || esc(run.status)}`;
+  $('strip-action').innerHTML = `当前活动：<strong>${esc(action)}</strong>${stats}`;
+}
+
+function updateInterveneBar(run) {
+  const send = $('intervene-send');
+  const active = run && ACTIVE_STATUSES.has(run.status);
+  const hasSession = Boolean(run && resumeCommand(run));
+  send.classList.toggle('interrupt', Boolean(active));
+  send.textContent = active ? '打断并纠正' : '继续追问 (--resume)';
+  send.disabled = !run || !hasSession || Boolean(selected?.intervening);
+  $('intervene-input').disabled = !run || !hasSession;
+  if (!run) $('intervene-feedback').textContent = '';
+  else if (!hasSession) $('intervene-feedback').textContent = '等待会话建立后才能插话。';
 }
 
 async function copyResume() {
@@ -419,39 +488,356 @@ async function stopSelected() {
   }
 }
 
+async function sendIntervention() {
+  const selection = selected;
+  const run = currentRun();
+  const input = $('intervene-input');
+  const prompt = input.value.trim();
+  if (!selection || !run || !prompt || selection.intervening) return;
+  const interrupt = ACTIVE_STATUSES.has(run.status);
+  selection.intervening = true;
+  const send = $('intervene-send');
+  send.disabled = true;
+  $('intervene-feedback').textContent = interrupt ? '正在打断并纠正…' : '正在发送追问…';
+  try {
+    const result = await api('/api/intervene', { task: selection.task, prompt, interrupt });
+    if (selection === selected) {
+      input.value = '';
+      $('intervene-feedback').textContent = `已插话（${result.mode === 'interrupt' ? '打断纠正' : '继续追问'}，第 ${result.interventions_count} 次），Claude 正在继续。`;
+    }
+  } catch (err) {
+    if (selection === selected) $('intervene-feedback').textContent = `插话失败：${err.message}`;
+  } finally {
+    selection.intervening = false;
+    if (selection === selected) updateInterveneBar(currentRun());
+  }
+}
+
+/* ---------- 对话流 ---------- */
+
+function fmtTime(ts) {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toTimeString().slice(0, 8);
+}
+
+function md(text) {
+  // Escape HTML first for XSS safety, then apply a small Markdown subset.
+  let s = esc(text);
+  const blocks = [];
+  s = s.replace(/```[^\n`]*\n([\s\S]*?)```/g, (m, code) => `\x00${blocks.push(`<pre class="md-code">${code}</pre>`) - 1}\x00`);
+  s = s.replace(/^(#{1,4})[ \t]+(.*)$/gm, (m, hashes, title) => `\x01${hashes.length}\x01${title}\x01`);
+  s = s.replace(/`([^`\n]+)`/g, '<code class="md-inline">$1</code>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  const out = [];
+  let list = null;
+  const flush = () => {
+    if (list) { out.push(`<${list.tag}>${list.items.join('')}</${list.tag}>`); list = null; }
+  };
+  for (const line of s.split('\n')) {
+    const bullet = line.match(/^[-*][ \t]+(.*)$/);
+    const ordered = line.match(/^\d+[.)][ \t]+(.*)$/);
+    if (bullet || ordered) {
+      const tag = bullet ? 'ul' : 'ol';
+      if (!list || list.tag !== tag) { flush(); list = { tag, items: [] }; }
+      list.items.push(`<li>${(bullet || ordered)[1]}</li>`);
+      continue;
+    }
+    flush();
+    const head = line.match(/^\x01([1-4])\x01(.*)\x01$/);
+    if (head) { out.push(`<h${Number(head[1]) + 1} class="md-h">${head[2]}</h${Number(head[1]) + 1}>`); continue; }
+    if (/^\x00\d+\x00$/.test(line)) { out.push(line); continue; }  // A fenced block is already block-level.
+    if (line.trim()) out.push(`<p>${line}</p>`);
+  }
+  flush();
+  return out.join('').replace(/\x00(\d+)\x00/g, (m, index) => blocks[Number(index)]);
+}
+
+function diffOps(oldText, newText) {
+  const a = String(oldText ?? '').split('\n');
+  const b = String(newText ?? '').split('\n');
+  if (a.length * b.length > 60000) {
+    return [...a.map(text => ['del', text]), ...b.map(text => ['add', text])];
+  }
+  const width = b.length + 1;
+  const table = new Uint16Array((a.length + 1) * width);
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      table[i * width + j] = a[i] === b[j]
+        ? table[(i + 1) * width + j + 1] + 1
+        : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { ops.push(['same', a[i]]); i++; j++; }
+    else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) { ops.push(['del', a[i]]); i++; }
+    else { ops.push(['add', b[j]]); j++; }
+  }
+  while (i < a.length) ops.push(['del', a[i++]]);
+  while (j < b.length) ops.push(['add', b[j++]]);
+  return ops;
+}
+
+function editDiffHtml(oldText, newText) {
+  const prefix = { del: '− ', add: '+ ', same: '  ' };
+  const cls = { del: 'd-del', add: 'd-add', same: 'd-same' };
+  const lines = diffOps(oldText, newText)
+    .map(([kind, text]) => `<span class="dline ${cls[kind]}">${esc(prefix[kind] + text)}</span>`)
+    .join('');
+  return `<div class="edit-diff">${lines || '<span class="dline d-same">(无内容差异)</span>'}</div>`;
+}
+
+function pillForTool(tool) {
+  if (!tool.completed) return badge('执行中', 'blue');
+  return tool.is_error ? badge('失败', 'rose') : badge('通过', 'green');
+}
+
+function toolTone(tool) {
+  if (!tool.completed) return 'tone-run';
+  return tool.is_error ? 'tone-err' : 'tone-ok';
+}
+
+function expandable(key, summary, bodyHtml) {
+  return `<details class="flow-details" data-key="${esc(key)}"><summary>${summary}</summary><div class="details-body">${bodyHtml}</div></details>`;
+}
+
+function renderTool(tool) {
+  const tone = toolTone(tool);
+  const key = `tool-${tool.id}`;
+  const head = `<div class="tool-head"><span class="tool-summary">${esc(tool.summary || tool.name)}</span>${pillForTool(tool)}</div>`;
+  if (tool.name === 'Edit') {
+    return `<div class="tool-card ${tone}" data-key="${esc(key)}">${head}
+      <div class="tool-file">✏️ ${esc(tool.file_path || '')}</div>${editDiffHtml(tool.old_string, tool.new_string)}</div>`;
+  }
+  if (tool.name === 'MultiEdit') {
+    const parts = (tool.edits || []).map((edit, index) =>
+      `<p class="muted" style="font-size:11px;margin-top:6px">编辑 ${index + 1}</p>${editDiffHtml(edit.old_string, edit.new_string)}`).join('');
+    return `<div class="tool-card ${tone}" data-key="${esc(key)}">${head}
+      <div class="tool-file">✏️ ${esc(tool.file_path || '')}</div>${parts}</div>`;
+  }
+  if (tool.name === 'Write') {
+    const preview = tool.content_preview
+      ? expandable(`${key}-preview`, `展开内容预览（${esc(tool.line_count ?? 0)} 行）`, `<pre class="tool-pre">${esc(tool.content_preview)}</pre>`)
+      : '';
+    return `<div class="tool-card ${tone}" data-key="${esc(key)}">${head}
+      <div class="tool-file">📝 ${esc(tool.file_path || '')} · ${esc(tool.line_count ?? 0)} 行</div>${preview}</div>`;
+  }
+  if (tool.name === 'Bash') {
+    const output = tool.output
+      ? expandable(`${key}-output`, '终端输出', `<pre class="tool-pre">${esc(tool.output)}</pre>`)
+      : '';
+    const desc = tool.description ? `<p class="muted" style="font-size:11px;margin-top:4px">${esc(tool.description)}</p>` : '';
+    return `<div class="tool-card ${tone}" data-key="${esc(key)}">${head}${desc}
+      <div class="tool-cmd">${esc(tool.command || '')}</div>${output}</div>`;
+  }
+  if (tool.name === 'Agent' || tool.name === 'Task') {
+    const type = tool.subagent_type ? ` <span class="mono muted">[${esc(tool.subagent_type)}]</span>` : '';
+    const desc = tool.description ? `<p class="muted" style="font-size:12px;margin-top:4px">${esc(tool.description)}</p>` : '';
+    const result = tool.result_preview
+      ? expandable(`${key}-result`, '子代理结论', `<pre class="tool-pre">${esc(tool.result_preview)}</pre>`)
+      : '';
+    let nested;
+    if (tool.agent_id && tool.subagent_available) {
+      nested = `<details class="flow-details subagent" data-key="${esc(`agent-${tool.id}`)}" data-agent-id="${esc(tool.agent_id)}">
+        <summary>🤖 展开子代理对话流 <span class="mono muted">${esc(tool.agent_id)}</span></summary>
+        <div class="details-body"><div class="subagent-body" data-agent-body="${esc(tool.agent_id)}"><p class="subagent-status">展开后加载…</p></div></div>
+      </details>`;
+    } else if (tool.agent_id) {
+      nested = `<p class="subagent-status">子代理 ${esc(tool.agent_id)} 的会话记录不可用。</p>`;
+    } else {
+      nested = '<p class="subagent-status">等待子代理分配会话…</p>';
+    }
+    return `<div class="tool-card ${tone}" data-key="${esc(key)}" style="border-left-color:var(--purple)">
+      <div class="tool-head"><span>🤖 子代理${type}</span>${pillForTool(tool)}</div>${desc}${result}${nested}</div>`;
+  }
+  const previews = [];
+  if (tool.input_preview) previews.push(expandable(`${key}-input`, '调用参数', `<pre class="tool-pre">${esc(tool.input_preview)}</pre>`));
+  if (tool.result_preview) previews.push(expandable(`${key}-result`, '返回结果', `<pre class="tool-pre">${esc(tool.result_preview)}</pre>`));
+  return `<div class="tool-card ${tone}" data-key="${esc(key)}">${head}${previews.join('')}</div>`;
+}
+
+function renderUserPrompt(item, index) {
+  const intervention = item.origin === 'human_intervention';
+  const label = intervention ? '🧑 你的插话纠正' : 'Antigravity 派发指令';
+  const text = String(item.text || '');
+  const time = item.ts ? `<span class="flow-time">${esc(fmtTime(item.ts))}</span>` : '';
+  const cls = `bubble-user${intervention ? ' intervention' : ''}`;
+  if (text.length > 600) {
+    const preview = text.slice(0, 180).trimEnd();
+    return `<div class="flow-item ${cls}" data-kind="user">
+      <details class="flow-details" data-key="up-${index}" style="border:0;background:transparent">
+        <summary><span class="bubble-label">${label}${time}</span><div class="bubble-text">${esc(preview)}…</div></summary>
+        <div class="details-body"><div class="bubble-text">${esc(text)}</div></div>
+      </details></div>`;
+  }
+  return `<div class="flow-item ${cls}" data-kind="user"><div class="bubble-label">${label}${time}</div><div class="bubble-text">${esc(text)}</div></div>`;
+}
+
+function renderAssistantTurn(item, index) {
+  const parts = [];
+  const time = item.ts ? `<span class="flow-time">${esc(fmtTime(item.ts))}</span>` : '';
+  for (const [thinkIndex, thinking] of (item.thinking || []).entries()) {
+    const duration = thinking.duration_ms != null ? badge(`${(thinking.duration_ms / 1000).toFixed(1)}s`, 'muted') : '';
+    parts.push(expandable(`th-${index}-${thinkIndex}`, `🧠 思考过程 ${duration}${thinkIndex === 0 ? time : ''}`,
+      `<div class="thinking-body">${esc(thinking.text)}</div>`));
+  }
+  if (item.text) parts.push(`<div class="bubble-assistant">${md(item.text)}${time}</div>`);
+  for (const tool of item.tools || []) parts.push(renderTool(tool));
+  return `<div class="flow-item turn-group" data-kind="assistant">${parts.join('')}</div>`;
+}
+
+function renderEventRow(ev) {
+  const tone = ev.level === 'error' ? 'rose' : ev.level === 'warn' ? 'amber' : 'muted';
+  const label = `<span class="mono muted">${esc(ev.offset || '')}</span> ${badge(ev.kind || 'event', tone)} ${esc(ev.summary || '')}`;
+  return ev.detail
+    ? expandable(`fev-${ev.seq}`, label, `<pre class="tool-pre">${esc(ev.detail)}</pre>`)
+    : `<div class="event">${label}</div>`;
+}
+
+function renderItems(items) {
+  return items.map((item, index) => {
+    if (item.kind === 'user_prompt') return renderUserPrompt(item, index);
+    if (item.kind === 'assistant_turn') return renderAssistantTurn(item, index);
+    if (item.kind || evSeq(item)) return renderEventRow(item);
+    return '';
+  }).join('');
+}
+
+function evSeq(item) {
+  return typeof item.seq === 'number';
+}
+
+function collectOpenKeys(container) {
+  return new Set([...container.querySelectorAll('details[open][data-key]')].map(el => el.dataset.key));
+}
+
+function restoreOpenKeys(container, keys) {
+  for (const el of container.querySelectorAll('details[data-key]')) {
+    if (keys.has(el.dataset.key)) el.open = true;
+  }
+}
+
+function renderTranscript(data) {
+  const flow = $('flow');
+  if (!data || data.ok === false) {
+    flow.innerHTML = `<p class="empty muted">${esc(data?.error || '暂无法读取会话记录。')}</p>`;
+    return;
+  }
+  const openKeys = collectOpenKeys(flow);
+  let inner;
+  if (data.source === 'fallback_events') {
+    const note = `<p class="subagent-status">会话原文尚未就绪，先显示精简事件流${data.session_id ? '' : '（等待 session 建立）'}。</p>`;
+    inner = note + ((data.items || []).map(renderEventRow).join('') || '<p class="empty muted">暂无事件。</p>');
+  } else {
+    inner = (data.items || []).length
+      ? renderItems(data.items)
+      : '<p class="empty muted">会话记录为空。</p>';
+  }
+  const truncation = data.truncated ? '<p class="truncated-note">⚠ 会话过长，仅显示最近的片段。</p>' : '';
+  const markup = truncation + inner;
+  if (markup === selected?.flowMarkup) return;
+  if (selected) selected.flowMarkup = markup;
+  flow.innerHTML = markup;
+  restoreOpenKeys(flow, openKeys);
+  // A re-render swaps the DOM, so toggle events never re-fire for details that
+  // were already open; the cache makes this reload cheap.
+  for (const details of flow.querySelectorAll('details.subagent[open][data-agent-id]')) loadSubagent(details);
+}
+
+async function loadTranscript() {
+  const selection = selected;
+  if (!selection || selection.pendingTranscript) return;
+  selection.pendingTranscript = true;
+  try {
+    // The raw payload doubles as the state signature: unchanged bytes skip rendering
+    // entirely, so polling never collapses open details or expanded subagents.
+    const text = await apiText(taskApi('/api/transcript', selection.task, selection.startedAt));
+    if (selection !== selected) return;
+    if (text !== selection.transcriptText) {
+      selection.transcriptText = text;
+      let data = null;
+      try { data = JSON.parse(text); } catch { data = { ok: false, error: '会话记录格式异常' }; }
+      renderTranscript(data);
+    }
+    $('flow-error').textContent = '';
+  } catch (err) {
+    if (selection === selected && ![404, 409].includes(err.status)) {
+      $('flow-error').textContent = `读取对话流失败：${err.message}`;
+    }
+  } finally {
+    selection.pendingTranscript = false;
+  }
+}
+
+async function loadSubagent(details) {
+  const agentId = details.dataset.agentId;
+  const body = details.querySelector('[data-agent-body]');
+  const selection = selected;
+  if (!agentId || !body || body.dataset.loading || body.dataset.rendered) return;
+  const cacheKey = agentId;
+  if (selection?.agentCache.has(cacheKey)) {
+    body.innerHTML = selection.agentCache.get(cacheKey);
+    body.dataset.rendered = '1';
+    return;
+  }
+  body.dataset.loading = '1';
+  body.innerHTML = '<p class="subagent-status">正在加载子代理会话…</p>';
+  try {
+    const params = new URLSearchParams({ task: selection.task, agent: agentId });
+    const text = await apiText(`/api/transcript?${params}`);
+    const data = JSON.parse(text);
+    if (!data.ok) throw new Error(data.error || '加载失败');
+    const html = (data.items || []).length ? renderItems(data.items) : '<p class="subagent-status">子代理会话为空。</p>';
+    selection?.agentCache.set(cacheKey, html);
+    if (body.isConnected) {
+      body.innerHTML = html;
+      body.dataset.rendered = '1';
+    }
+  } catch (err) {
+    if (body.isConnected) body.innerHTML = `<p class="subagent-status">加载子代理会话失败：${esc(err.message)}</p>`;
+  } finally {
+    delete body.dataset.loading;
+  }
+}
+
+/* ---------- 门禁详情 ---------- */
+
 function renderGate(run) {
   const active = ACTIVE_STATUSES.has(run.status);
-  const receipt = selected.receipt;
+  const receipt = selected?.receipt;
   const data = { ...receipt, ...run };
-  const evidence = $('gate-evidence');
-  evidence.hidden = active || !data.gate_verdict;
-  if (!evidence.hidden) {
-    const checks = (data.verify_results || []).map(check => {
-      const heading = `<code>${esc(check.cmd)}</code> ${badge(`退出码 ${check.exit_code} · ${check.passed ? '通过' : '失败'}`, check.passed ? 'green' : 'rose')} <span class="mono muted">${esc(check.duration_ms ?? '—')} ms</span>`;
-      return check.output_tail
-        ? `<details class="check"><summary>${heading}</summary><pre class="output">${esc(check.output_tail)}</pre></details>`
-        : `<div class="check">${heading}</div>`;
-    }).join('');
-    const flags = (data.flags || []).map(flag => `<div class="flag">
-      ${badge(flag.severity, FLAG_TONES.get(flag.severity))} <code>${esc(flag.code)}</code>
-      <p>${esc(flag.message)}</p>${flag.files?.length ? `<code class="muted">${esc(flag.files.join(' · '))}</code>` : ''}
-    </div>`).join('');
-    const markup = `<h3>独立验收命令</h3>${checks || '<p class="muted">未记录独立验收命令。</p>'}
-      <h3>Anti-Gaming 检查</h3>${flags || '<p class="muted">未记录异常标记。</p>'}
-      <h3>自动修复 / Adversarial Review</h3>
-      <p>自动修复：<strong>${esc(data.auto_fix_used ?? '—')}</strong> 次</p>
-      <p id="review-summary">${esc(data.review_summary || (data.review_recommended ? '建议打开 claude-view 复核' : '未记录对抗审查结论。'))}</p>`;
-    // Do not close an expanded output tail on each unchanged poll.
-    if (markup !== evidence.markup) { evidence.innerHTML = markup; evidence.markup = markup; }
-  }
+  const checks = (data.verify_results || []).map(check => {
+    const heading = `<code>${esc(check.cmd)}</code> ${badge(`退出码 ${check.exit_code} · ${check.passed ? '通过' : '失败'}`, check.passed ? 'green' : 'rose')} <span class="mono muted">${esc(check.duration_ms ?? '—')} ms</span>`;
+    return check.output_tail
+      ? `<details class="check"><summary>${heading}</summary><pre class="output">${esc(check.output_tail)}</pre></details>`
+      : `<div class="check">${heading}</div>`;
+  }).join('');
+  const flags = (data.flags || []).map(flag => `<div class="flag">
+    ${badge(flag.severity, FLAG_TONES.get(flag.severity))} <code>${esc(flag.code)}</code>
+    <p>${esc(flag.message)}</p>${flag.files?.length ? `<code class="muted">${esc(flag.files.join(' · '))}</code>` : ''}
+  </div>`).join('');
+  const interventions = (data.human_interventions || []).map(item => {
+    const when = typeof item.ts === 'number' ? new Date(item.ts * 1000).toLocaleString() : '';
+    return `<li>${badge(item.mode === 'interrupt' ? '打断纠正' : '继续追问', item.mode === 'interrupt' ? 'rose' : 'blue')} <span class="mono muted">${esc(when)}</span> ${esc(item.prompt)}</li>`;
+  }).join('');
   const files = receipt?.files_changed || [];
   const lines = data.diff_lines;
   const criteria = data.criteria || run.criteria || [];
   const summary = receipt?.claude_summary || run.final_summary;
-  $('pane-gate').innerHTML = `<h3>验收条件</h3>${criteria.length ? `<ul>${criteria.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '<p class="muted">本次任务未设置验收条件。</p>'}
+  const markup = `<h3>验收条件</h3>${criteria.length ? `<ul>${criteria.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '<p class="muted">本次任务未设置验收条件。</p>'}
+    ${data.human_intervened ? `<h3>人工介入记录（验收优先参考）</h3><ul>${interventions}</ul>` : ''}
     <h3>变更范围</h3>${lines ? `<p class="mono">${esc(lines.total)} 行（+${esc(lines.added)} / −${esc(lines.deleted)}）</p>` : '<p class="muted">暂无变更统计。</p>'}
     ${files.length ? `<ul class="mono">${files.map(file => `<li>${esc(file)}</li>`).join('')}</ul>` : ''}
+    <h3>独立验收命令</h3>${checks || `<p class="muted">${active ? '任务执行中，验收命令尚未运行。' : '未记录独立验收命令。'}</p>`}
+    <h3>Anti-Gaming 检查</h3>${flags || '<p class="muted">未记录异常标记。</p>'}
+    <h3>自动修复 / Adversarial Review</h3>
+    <p>自动修复：<strong>${esc(data.auto_fix_used ?? '—')}</strong> 次</p>
+    <p id="review-summary">${esc(data.review_summary || (data.review_recommended ? '建议人工复核本次改动。' : '未记录对抗审查结论。'))}</p>
     <h3>执行结论</h3>${summary ? `<pre class="output">${esc(summary)}</pre>` : `<p class="muted">${active ? '任务执行中，等待验收回执。' : '暂无执行结论或验收回执。'}</p>`}`;
+  // Do not close an expanded output tail on each unchanged poll.
+  if (markup !== renderGate.markup) { $('pane-gate').innerHTML = markup; renderGate.markup = markup; }
 }
 
 async function loadReceipt(run) {
@@ -460,7 +846,7 @@ async function loadReceipt(run) {
   selection.pendingReceipt = true;
   try {
     selection.receipt = await api(taskApi('/api/receipt', selection.task, selection.startedAt));
-    if (selection === selected) renderGate(currentRun());
+    if (selection === selected) { renderGate(currentRun()); renderStrip(currentRun()); renderSelected(currentRun()); }
   } catch (err) {
     if (selection === selected && ![404, 409].includes(err.status)) $('poll-error').textContent = '读取验收回执失败，将重试。';
   } finally {
@@ -492,6 +878,8 @@ async function loadDiff(force = false) {
     selection.pendingDiff = false;
   }
 }
+
+/* ---------- 精简事件 ---------- */
 
 function showEvent(ev) {
   if (filter === 'heartbeat') return ev.kind === 'heartbeat';
@@ -542,6 +930,7 @@ async function loadEvents() {
 function loadActiveTab() {
   if (tab === 'diff') return loadDiff();
   if (tab === 'events') return loadEvents();
+  if (tab === 'flow') return loadTranscript();
 }
 
 function setTab(name) {
@@ -576,11 +965,13 @@ async function refreshRuns() {
   setTimeout(refreshRuns, delay);
 }
 
-$('view-start').addEventListener('click', () => changeView(true));
-$('view-stop').addEventListener('click', () => changeView(false));
 $('copy-resume').addEventListener('click', copyResume);
 $('btn-stop').addEventListener('click', stopSelected);
 $('refresh-diff').addEventListener('click', () => loadDiff(true));
+$('intervene-send').addEventListener('click', sendIntervention);
+$('intervene-input').addEventListener('keydown', event => {
+  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); sendIntervention(); }
+});
 $('runs-list').addEventListener('click', event => {
   const btn = event.target.closest('[data-task]');
   if (!btn) return;
@@ -612,9 +1003,12 @@ $('event-filters').addEventListener('click', event => {
   for (const pill of $('event-filters').querySelectorAll('button')) pill.setAttribute('aria-pressed', pill === btn);
   renderTimeline();
 });
+$('flow').addEventListener('toggle', event => {
+  const details = event.target;
+  if (details instanceof HTMLDetailsElement && details.open && details.dataset.agentId) loadSubagent(details);
+}, true);
 
 refreshRuns();
-refreshView();
 </script>
 </body>
 </html>

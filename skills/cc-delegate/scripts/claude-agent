@@ -7,7 +7,8 @@ overridden via --model or --effort.
 """
 
 import argparse
-from contextlib import contextmanager
+from collections import deque
+from contextlib import contextmanager, ExitStack
 import difflib
 import fcntl
 import glob
@@ -27,11 +28,17 @@ import threading
 import time
 from urllib.parse import parse_qs, unquote
 import urllib.request
+from uuid import uuid4
 
 RUNS_ROOT = os.path.expanduser("~/.gemini/antigravity/sidecar_data/cc-delegate/runs")
+CLAUDE_PROJECTS_ROOT = os.path.expanduser("~/.claude/projects")
+SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{3,127}")
+AGENT_ID = re.compile(r"[a-zA-Z0-9_-]{3,64}")
+HUMAN_INTERVENTION = "[Human Intervention]"
 DIFF_LIMIT = 65536
 VIEW_PORT = 47892
-RECEIPT_STATE_FIELDS = ("gate_verdict", "flags", "verify_results", "auto_fix_used", "diff_lines", "review_summary", "review_recommended")
+RECEIPT_STATE_FIELDS = ("gate_verdict", "flags", "verify_results", "auto_fix_used", "diff_lines", "review_summary",
+                        "review_recommended", "human_intervened", "human_interventions")
 ACTIVE_STATUSES = {"running", "waiting_model", "tool_running", "retrying"}
 UI_LOCK_FILE = "/tmp/claude-agent/ui.lock"
 UI_PID_FILE = "/tmp/claude-agent/ui.pid"
@@ -197,6 +204,266 @@ def read_events(path: str, since: int = 0) -> list[dict]:
     except FileNotFoundError:
         pass
     return events
+
+
+@contextmanager
+def transcript_directory(path, parent=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if parent is not None:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def open_regular_text(name, directory=None):
+    # Do not follow symlinks or open a FIFO/device as a transcript or run artifact.
+    if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+        raise FileNotFoundError(name)
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    file = os.fdopen(fd, encoding="utf-8", errors="replace")
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        file.close()
+        raise FileNotFoundError(name)
+    return file
+
+
+def transcript_rows(file):
+    for line in file:
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue  # A live transcript can have a partial final line.
+        if isinstance(row, dict):
+            yield row
+
+
+def load_interventions(run_dir, *, directory=None) -> list[dict]:
+    try:
+        with open_regular_text(os.path.join(run_dir, "interventions.json"), directory) as file:
+            records = json.load(file)
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(records, list):
+        return []
+    return [item for item in records if isinstance(item, dict) and isinstance(item.get("prompt"), str)
+            and type(item.get("ts")) in (int, float, str) and item.get("mode") in ("interrupt", "followup")]
+
+
+def intervention_fields(interventions):
+    return {"human_intervened": bool(interventions), "human_interventions": [
+        {"ts": item["ts"], "mode": item["mode"], "prompt": truncate(item["prompt"], 240)}
+        for item in interventions[-5:]
+    ]}
+
+
+def transcript_preview(value, limit):
+    text = redact_secrets(value if isinstance(value, str) else compact_json(value))
+    raw = text.encode("utf-8", "backslashreplace")
+    return text if len(raw) <= limit else raw[:limit - 3].decode("utf-8", "ignore") + "…"
+
+
+def transcript_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(block["text"] for block in content if isinstance(block, dict)
+                         and block.get("type") == "text" and isinstance(block.get("text"), str))
+    return ""
+
+
+def transcript_tool(block, cwd):
+    name, inp = block.get("name"), block.get("input")
+    if not isinstance(name, str):
+        return None
+    inp = inp if isinstance(inp, dict) else {}
+    tool = {"id": block["id"], "name": name, "summary": summarize_tool_call(name, inp, cwd),
+            "completed": False, "is_error": False}
+
+    def edit_fields(edit):
+        return {key: transcript_preview(edit.get(key) or "", 8192) for key in ("old_string", "new_string")}
+
+    if name in ("Edit", "MultiEdit", "Write"):
+        tool["file_path"] = short_path(inp.get("file_path") or "", cwd)
+    if name == "Edit":
+        tool.update(edit_fields(inp))
+    elif name == "MultiEdit":
+        edits = inp.get("edits")
+        tool["edits"] = [edit_fields(edit) for edit in edits if isinstance(edit, dict)] if isinstance(edits, list) else []
+    elif name == "Write":
+        content = inp.get("content")
+        content = content if isinstance(content, str) else ""
+        tool.update(content_preview=transcript_preview(content, 4096), line_count=len(content.splitlines()))
+    elif name == "Bash":
+        tool.update(command=transcript_preview(inp.get("command") or "", 8192),
+                    description=transcript_preview(inp.get("description") or "", 1024), output="")
+    elif name in ("Agent", "Task"):
+        tool.update(subagent_type=inp.get("subagent_type") or "", description=inp.get("description") or "",
+                    agent_id="", subagent_available=False, result_preview="")
+    else:
+        tool.update(input_preview=transcript_preview(inp, 1024), result_preview="")
+    return redact_data(tool)
+
+
+def native_transcript_items(file, cwd, recorded_prompts, agents):
+    items, tools = deque(), {}
+    truncated = False
+    for row in transcript_rows(file):
+        role = row.get("type")
+        message = row.get("message")
+        if role not in ("user", "assistant") or not isinstance(message, dict) or (role == "user" and row.get("isMeta")):
+            continue
+        content = message.get("content")
+        blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+        text = transcript_text(content)
+        ts = redact_data(row.get("timestamp"))
+        if role == "user":
+            result = row.get("toolUseResult")
+            for block in blocks:
+                tool_id = block.get("tool_use_id")
+                if block.get("type") != "tool_result" or not isinstance(tool_id, str) or tool_id not in tools:
+                    continue
+                tool = tools[tool_id]
+                tool.update(completed=True, is_error=bool(block.get("is_error")))
+                output = transcript_text(block.get("content"))
+                if tool["name"] == "Bash":
+                    if not output and isinstance(result, dict):
+                        output = "\n".join(result[k] for k in ("stdout", "stderr") if isinstance(result.get(k), str))
+                    tool["output"] = transcript_preview(output, 8192)
+                elif tool["name"] in ("Agent", "Task"):
+                    aid = result.get("agentId") if isinstance(result, dict) else None
+                    if isinstance(aid, str) and AGENT_ID.fullmatch(aid):
+                        tool.update(agent_id=aid, subagent_available=aid in agents)
+                    tool["result_preview"] = transcript_preview(output, 2048)
+                elif "result_preview" in tool:
+                    tool["result_preview"] = transcript_preview(output, 1536)
+            if not text:
+                continue
+            clean = redact_secrets(text)
+            origin = "human_intervention" if clean.lstrip().startswith(HUMAN_INTERVENTION) or clean.strip() in recorded_prompts else "dispatched"
+            # The runner may prepend the delegated execution contract on resume.
+            if f"\n\n{HUMAN_INTERVENTION}\n" in clean:
+                origin = "human_intervention"
+            item = {"kind": "user_prompt", "ts": ts, "origin": origin, "text": transcript_preview(clean, 65536)}
+        else:
+            item = {"kind": "assistant_turn", "ts": ts, "text": transcript_preview(text, 65536), "thinking": [], "tools": []}
+            for block in blocks:
+                if block.get("type") == "thinking":
+                    item["thinking"].append({"text": transcript_preview(block.get("thinking") or "", 16384),
+                                             "duration_ms": row.get("thinkingDurationMs")})
+                elif block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                    if tool := transcript_tool(block, cwd):
+                        tools[block["id"]] = tool
+                        item["tools"].append(tool)
+            if not (item["text"] or item["thinking"] or item["tools"]):
+                continue
+        items.append(item)
+        if len(items) > 250:
+            truncated = True
+            for tool in items.popleft().get("tools", []):
+                # Claude tool IDs are unique in a session.
+                tools.pop(tool["id"], None)
+    return list(items), truncated
+
+
+def transcript_error(message, status):
+    return {"ok": False, "error": message, "http_status": status}
+
+
+def load_transcript(task: str, agent_id: str | None = None, *, runs_root: str = RUNS_ROOT,
+                    projects_root: str = CLAUDE_PROJECTS_ROOT) -> dict:
+    try:
+        task = requested_task(task)
+    except ValueError as exc:
+        return transcript_error(str(exc), 400)
+    if agent_id is not None and (not isinstance(agent_id, str) or not AGENT_ID.fullmatch(agent_id)):
+        return transcript_error("Invalid agent_id", 400)
+    try:
+        with transcript_directory(runs_root) as root, transcript_directory(task, root) as directory:
+            with open_regular_text("state.json", directory) as file:
+                state = json.load(file)
+            if not isinstance(state, dict) or not state:
+                return transcript_error("Run not found", 404)
+            sid = state.get("session_id") or ""
+            if sid and (not isinstance(sid, str) or not SESSION_ID.fullmatch(sid)):
+                return transcript_error("Invalid session_id", 400)
+            view = {"ok": True, "task": task, "source": "fallback_events", "session_id": sid,
+                    "agent_id": agent_id or "", "subagents": [], "truncated": False, "items": []}
+            prompts = {redact_secrets(item["prompt"]).strip() for item in load_interventions("", directory=directory)
+                       if item.get("session_id") == sid}
+            if sid:
+                read_native_transcript(view, projects_root, state.get("cwd") or "", prompts)
+            if view["source"] == "fallback_events":
+                if agent_id is not None:
+                    return transcript_error("Subagent transcript not found", 404)
+                try:
+                    with open_regular_text("events.jsonl", directory) as file:
+                        items = deque(maxlen=250)
+                        for row in transcript_rows(file):
+                            if type(row.get("seq")) is int and row["seq"] > 0:
+                                view["truncated"] |= len(items) == items.maxlen
+                                items.append(redact_data(row))
+                        view["items"] = list(items)
+                except OSError:
+                    pass
+    except (OSError, ValueError, RecursionError):
+        return transcript_error("Run not found", 404)
+    # Exact compact JSON byte count, including commas and the envelope.
+    limit = 512 * 1024
+    items = view.pop("items")
+    size = len(compact_json({**view, "truncated": False, "items": []}).encode())
+    while size > limit and view["subagents"]:
+        size -= len(compact_json(view["subagents"].pop()).encode()) + 1
+        view["truncated"] = True
+    # Recount after trimming, since the first element has no leading comma.
+    size = len(compact_json({**view, "truncated": False, "items": []}).encode())
+    first = len(items)
+    for item in reversed(items):
+        size += len(compact_json(item).encode()) + (first < len(items))
+        if size > limit:
+            break
+        first -= 1
+    view["truncated"] |= first > 0
+    view["items"] = items[first:]
+    return view
+
+
+def read_native_transcript(view, projects_root, cwd, prompts):
+    sid, agent = view["session_id"], view["agent_id"]
+    try:
+        with transcript_directory(projects_root) as root:
+            for name in sorted(os.listdir(root)):
+                with ExitStack() as stack:
+                    try:
+                        project = stack.enter_context(transcript_directory(name, root))
+                        main = stack.enter_context(open_regular_text(f"{sid}.jsonl", project))
+                    except OSError:
+                        continue
+                    agents = set()
+                    try:
+                        session = stack.enter_context(transcript_directory(sid, project))
+                        subdir = stack.enter_context(transcript_directory("subagents", session))
+                        for filename in os.listdir(subdir):
+                            match = re.fullmatch(r"agent-([a-zA-Z0-9_-]{3,64})\.jsonl", filename)
+                            if match:
+                                try:
+                                    with open_regular_text(filename, subdir):
+                                        agents.add(match[1])
+                                except OSError:
+                                    continue
+                        if agent:
+                            main = stack.enter_context(open_regular_text(f"agent-{agent}.jsonl", subdir))
+                    except OSError:
+                        if agent:
+                            continue
+                    items, truncated = native_transcript_items(main, cwd, prompts, agents)
+                    view.update(source="claude_jsonl", subagents=[{"agent_id": aid} for aid in sorted(agents)],
+                                items=items, truncated=truncated)
+                    return
+    except OSError:
+        pass
 
 
 def last_event_seq(path: str) -> int:
@@ -1016,9 +1283,13 @@ def kill_process_group(proc: subprocess.Popen) -> None:
             proc.kill()
 
 
-def check_claude_liveness(pid: int | None, cwd: str, session_id: str, recent_secs: int = 120) -> tuple[bool, str]:
+def check_claude_liveness(pid: int | None, cwd: str, session_id: str, recent_secs: int = 120,
+                          in_flight: bool = False) -> tuple[bool, str]:
     """Probe whether Claude Code is still actively working before declaring a stall."""
-    if pid and is_pid_alive(pid):
+    # Persistent MCP/LSP child processes outlive any single tool call, so they only
+    # prove liveness while a tool is actually executing. When waiting on the LLM
+    # (no in-flight tool) only the session transcript's mtime is evidence.
+    if in_flight and pid and is_pid_alive(pid):
         try:
             res = subprocess.run(
                 ["pgrep", "-P", str(pid)],
@@ -1176,7 +1447,7 @@ def run_once(cmd: list[str], prompt_text: str, cwd: str, monitor: StreamMonitor,
         idle_secs = now - monitor.state.get("last_substantive_at", attempt_start)
         if idle_secs > thresh:
             alive, alive_reason = check_claude_liveness(
-                proc.pid, cwd, monitor.state.get("session_id") or "", min(thresh, 180)
+                proc.pid, cwd, monitor.state.get("session_id") or "", min(thresh, 180), in_flight=bool(in_flight)
             )
             if alive:
                 monitor.touch_substantive(now)
@@ -1326,9 +1597,14 @@ def compact_receipt(receipt: dict, max_bytes: int = 2800) -> dict:
             flag.pop("files", None)  # Full details remain in state.json.
         if fits():
             return data
-    for key in ("task", "session_id", "model", "resume_cmd", "claude_view_url"):
+    for key in ("task", "session_id", "model", "resume_cmd"):
         if key in data:
             data[key] = clip(data[key], 100)
+    for size in (100, 80, 60, 40, 20, 1):
+        if fits():
+            return data
+        for item in data.get("human_interventions", []):
+            item["prompt"] = clip(item["prompt"], size)
     if not fits():
         raise ValueError("Receipt budget is smaller than the required fields")
     return data
@@ -1347,10 +1623,28 @@ def archive_artifacts(run_dir: str, *names: str) -> None:
             os.rename(path, f"{path}.{suffix}")
 
 
-def detach_run(args, cwd: str, task: str, run_dir: str, raw_prompt: str) -> int:
+def contract_fields(args):
+    return {f"contract_{key}": getattr(args, key) or [] for key in ("scope", "verify", "criteria")}
+
+
+def resume_contract(run_dir, state):
+    # State/API views stay redacted. The owner-only file preserves any original
+    # verification arguments that redaction would otherwise change on resume.
+    try:
+        with open_regular_text(os.path.join(run_dir, "contract.json")) as file:
+            saved = json.load(file)
+    except (OSError, ValueError):
+        saved = {}
+    return {key: saved.get(f"contract_{key}", state.get(f"contract_{key}", state.get("criteria", []) if key == "criteria" else []))
+            for key in ("scope", "verify", "criteria")}
+
+
+def reserve_detached_run(args, cwd, task, run_dir, raw_prompt, prior, interventions):
+    # Caller owns run_lock. Share the run --detach handoff with steer so a
+    # history append and task reservation cannot race a second launch.
     prompt_path = os.path.join(run_dir, "prompt.txt")
     cmd = [sys.executable, os.path.abspath(__file__), "run", "--_detached", "--prompt-file", prompt_path,
-           "--task", task, "--cwd", cwd]
+           "--task", task, "--cwd", cwd, "--runs-root", os.path.dirname(run_dir)]
     for name in ("mode", "auto_fix_max", "review_threshold", "idle_timeout", "tool_timeout", "max_time", "retries",
                  "heartbeat", "resume", "worktree", "omc", "agent", "allowed_tools", "ui_port", "model", "effort"):
         value = getattr(args, name)
@@ -1359,28 +1653,38 @@ def detach_run(args, cwd: str, task: str, run_dir: str, raw_prompt: str) -> int:
     for name in ("auto_review", "quiet_stream", "quiet_text", "new", "dont_ask", "no_ui"):
         if getattr(args, name):
             cmd.append(f"--{name.replace('_', '-')}")
-    # Keep raw verification inputs out of the detached child's process arguments.
-    payload = {"prompt": raw_prompt, **{key: getattr(args, key) for key in ("verify", "scope", "criteria")}}
-    state_path = os.path.join(run_dir, "state.json")
+    # Keep the prompt and raw verification inputs out of process arguments.
+    payload = {"prompt": raw_prompt, **{key: getattr(args, key) for key in ("verify", "scope", "criteria")},
+               "previous_workspace": [prior.get("worktree_cwd"), prior.get("session_id")]}
+    atomic_write_text(prompt_path, compact_json(payload))
+    try:
+        with open(os.path.join(run_dir, "runner.log"), "w", encoding="utf-8") as log:
+            child = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    except OSError:
+        os.unlink(prompt_path)
+        raise
+    archive_artifacts(run_dir, "receipt.json")
+    now = time.time()
+    state = {"task": task, "status": "running", "mode": args.mode, "cwd": cwd, "reserved": True,
+             "updated_at": now, "started_at": now, "runner_pid": child.pid, "last_action": "正在启动...",
+             **contract_fields(args), **intervention_fields(interventions)}
+    if args.resume and not args.new:
+        state["session_id"] = prior.get("session_id", "") if args.resume == "__AUTO__" else args.resume
+    write_state(os.path.join(run_dir, "state.json"), state)
+    # The standalone server outlives its workers. Reap our own child so a
+    # subsequent interrupt does not mistake a zombie for a live runner.
+    threading.Thread(target=child.wait, daemon=True).start()
+    return child.pid
+
+
+def detach_run(args, cwd: str, task: str, run_dir: str, raw_prompt: str) -> int:
     with run_lock(run_dir):
-        prior = load_state(state_path)
+        prior = load_state(os.path.join(run_dir, "state.json"))
         if run_is_active(prior):
             print(f"Error: task is already active: {redact_secrets(task)}", file=sys.stderr)
             return 1
-        payload["previous_workspace"] = [prior.get("worktree_cwd"), prior.get("session_id")]
-        atomic_write_text(prompt_path, compact_json(payload))
-        try:
-            with open(os.path.join(run_dir, "runner.log"), "w", encoding="utf-8") as log:
-                child = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        except OSError:
-            os.unlink(prompt_path)
-            raise
-        archive_artifacts(run_dir, "receipt.json")
-        now = time.time()
-        write_state(state_path, {"task": task, "status": "running", "mode": args.mode, "cwd": cwd, "reserved": True,
-                                 "updated_at": now, "started_at": now, "runner_pid": child.pid, "last_action": "正在启动..."})
-    print(compact_json(redact_data({"ok": True, "task": task, "pid": child.pid, "status": "running", "run_dir": run_dir,
-                                    "claude_view_url": view_url()})), flush=True)
+        pid = reserve_detached_run(args, cwd, task, run_dir, raw_prompt, prior, load_interventions(run_dir))
+    print(compact_json(redact_data({"ok": True, "task": task, "pid": pid, "status": "running", "run_dir": run_dir})), flush=True)
     return 0
 
 
@@ -1404,7 +1708,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     task = args.task or sanitize_task_name("")
-    run_dir = os.path.join(RUNS_ROOT, task)
+    run_dir = os.path.join(os.path.abspath(args.runs_root), task)
     os.makedirs(run_dir, mode=0o700, exist_ok=True)
     if args.detach and not args._detached:
         return detach_run(args, cwd, task, run_dir, raw_prompt)
@@ -1445,6 +1749,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "pid": None,
         "runner_pid": os.getpid(),
         "criteria": args.criteria or [],
+        "dont_ask": bool(args.dont_ask),
+        "allowed_tools": args.allowed_tools or "",
     }
 
     patch_path = os.path.join(run_dir, "diff.patch")
@@ -1481,6 +1787,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 cwd = existing
                 state_dict.update(cwd=cwd, worktree_cwd=cwd)
                 worktree_option = None
+        contract = contract_fields(args)
+        atomic_write_text(os.path.join(run_dir, "contract.json"), compact_json(contract))
+        state_dict.update(contract, auto_fix_max=args.auto_fix_max, auto_review=args.auto_review,
+                          review_threshold=args.review_threshold, **intervention_fields(load_interventions(run_dir)))
         # Keep previous artifacts without serving stale receipts for an active run.
         names = ("diff.patch", "receipt.json") if resume_sid or was_stopped else ("diff.patch", "receipt.json", "events.jsonl")
         archive_artifacts(run_dir, *names)
@@ -1661,14 +1971,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         if stored.get("status") == "stopped":
             status, exit_code = "stopped", 130
         st = monitor.state
-        st.update(status=status, exit_code=exit_code, in_flight_tools={})
+        st.update(status=status, exit_code=exit_code, in_flight_tools={}, **intervention_fields(load_interventions(run_dir)))
         sid = st.get("session_id") or ""
         receipt = compact_receipt({
             "task": task, "status": status, "exit_code": exit_code, "session_id": sid, "model": st["model"],
             "turns": st["turns"], "cost_usd": st["cost_usd"], "duration_s": round(time.time() - st["started_at"], 2),
             **{key: st[key] for key in RECEIPT_STATE_FIELDS}, "criteria": st["criteria"],
             "files_changed": gate["files_changed"], "claude_summary": st["final_summary"],
-            "resume_cmd": f"claude --resume {shlex.quote(sid)}" if sid else "", "claude_view_url": view_url(),
+            "resume_cmd": f"claude --resume {shlex.quote(sid)}" if sid else "",
         })
         serialized = compact_json(receipt)
         atomic_write_text(patch_path, redact_secrets(patch).encode("utf-8")[:DIFF_LIMIT].decode("utf-8", "ignore"))
@@ -1808,6 +2118,109 @@ def stop_task(task: str, *, runs_root=None, started_at=None, request_only=False)
             break
         state = current
     return {"ok": True, "task": task, "status": "stopped"}
+
+
+def steer_task(task: str, prompt: str, *, interrupt: bool = False, runs_root: str = RUNS_ROOT) -> dict:
+    try:
+        task = requested_task(task)
+    except ValueError as exc:
+        return transcript_error(str(exc), 400)
+    if type(interrupt) is not bool:
+        return transcript_error("Expected a boolean interrupt", 400)
+    if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 8000:
+        return transcript_error("Expected a non-empty prompt of at most 8000 characters", 400)
+    prompt = prompt.strip()
+    run_dir = os.path.join(os.path.abspath(runs_root), task)
+    state_path = os.path.join(run_dir, "state.json")
+    if not os.path.isdir(run_dir) or os.path.islink(run_dir):
+        return transcript_error("Run not found", 404)
+
+    def conflict():
+        return {**transcript_error("任务仍在执行中；请先停止或选择「打断并纠正」", 409), "code": "TASK_RUNNING"}
+
+    try:
+        with run_lock(run_dir):
+            prior = load_state(state_path)
+            if not prior:
+                return transcript_error("Run not found", 404)
+            active = run_is_active(prior)
+            if active and not interrupt:
+                return conflict()
+            sid, cwd = prior.get("session_id"), prior.get("cwd")
+            if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+                return transcript_error("Run has no valid session_id", 400)
+            if not isinstance(cwd, str) or not os.path.isabs(cwd) or os.path.realpath(cwd) == "/" or not os.path.isdir(cwd):
+                return transcript_error("Run has no valid cwd", 400)
+            started_at = prior.get("started_at")
+        if active:
+            stop_task(task, runs_root=runs_root, started_at=started_at, request_only=True)
+            deadline = time.monotonic() + 6
+            while True:
+                current = load_state(state_path)
+                if current.get("started_at") != started_at:
+                    raise StopConflict("Task was replaced by a newer run")
+                pids = {st.get(key) for st in (prior, current) for key in ("runner_pid", "pid")}
+                if not any(is_pid_alive(pid) for pid in pids):
+                    break
+                if time.monotonic() >= deadline:
+                    return transcript_error("Timed out waiting for the task to stop", 409)
+                time.sleep(0.05)
+
+        with run_lock(run_dir):
+            state = load_state(state_path)
+            if not state or state.get("started_at") != started_at or state.get("session_id") != sid:
+                raise StopConflict("Task was replaced by a newer run")
+            if run_is_active(state):
+                return conflict()
+            options = ["run", "--no-ui", "--detach", "--quiet-stream", f"--task={task}", f"--cwd={cwd}",
+                       f"--mode={state.get('mode') or 'code'}", f"--resume={sid}"]
+            for key in ("auto_fix_max", "review_threshold"):
+                if type(state.get(key)) is int:
+                    options.append(f"--{key.replace('_', '-')}={state[key]}")
+            if state.get("auto_review") is True:
+                options.append("--auto-review")
+            # A steering resume must inherit, never widen, the original tool permissions.
+            if state.get("dont_ask") is True:
+                options.append("--dont-ask")
+            if type(state.get("allowed_tools")) is str and state["allowed_tools"].strip():
+                options.append(f"--allowed-tools={state['allowed_tools'].strip()}")
+            args = build_parser().parse_args(options)
+            for key, value in resume_contract(run_dir, state).items():
+                setattr(args, key, value)
+            mode = "interrupt" if interrupt else "followup"
+            history_path = os.path.join(run_dir, "interventions.json")
+            interventions = load_interventions(run_dir)
+            records = [*interventions, {"id": uuid4().hex, "ts": time.time(), "mode": mode,
+                                       "prompt": redact_secrets(prompt), "session_id": sid}]
+            atomic_write_text(history_path, compact_json(records))
+            try:
+                pid = reserve_detached_run(args, cwd, task, run_dir, f"{HUMAN_INTERVENTION}\n{prompt}", state, records)
+            except OSError:
+                if interventions:
+                    atomic_write_text(history_path, compact_json(interventions))
+                else:
+                    os.unlink(history_path)
+                raise
+        return {"ok": True, "task": task, "mode": mode, "pid": pid, "session_id": sid, "interventions_count": len(records)}
+    except StopConflict as exc:
+        return transcript_error(str(exc), 409)
+    except FileNotFoundError:
+        return transcript_error("Run not found", 404)
+    except (OSError, ValueError):
+        return transcript_error("Unable to resume task", 500)
+
+
+def cmd_transcript(args: argparse.Namespace) -> int:
+    result = load_transcript(args.task, args.agent, runs_root=args.runs_root)
+    print(compact_json(result))
+    return 0 if result["ok"] else 1
+
+
+def cmd_steer(args: argparse.Namespace) -> int:
+    prompt = sys.stdin.read() if args.prompt == "-" else args.prompt
+    result = steer_task(args.task, prompt, interrupt=args.interrupt, runs_root=args.runs_root)
+    print(compact_json(result))
+    return 0 if result["ok"] else 1
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
@@ -2032,7 +2445,7 @@ def make_handler():
             self.wfile.write(body)
 
         def send_json(self, code: int, payload) -> None:
-            self.send_body(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            self.send_body(code, "application/json; charset=utf-8", compact_json(payload).encode("utf-8"))
 
         def do_GET(self) -> None:
             path, _, query = self.path.partition("?")
@@ -2051,11 +2464,10 @@ def make_handler():
                 return
 
             params = parse_qs(query, keep_blank_values=True)
-            if path == "/api/view/status":
-                try:
-                    self.send_json(200, view_status(validated_port(params.get("port", [VIEW_PORT])[0])))
-                except ValueError as exc:
-                    self.send_json(400, {"error": str(exc)})
+            if path == "/api/transcript":
+                result = load_transcript(params.get("task", [None])[0], params.get("agent", [None])[0] or None,
+                                         runs_root=RUNS_ROOT, projects_root=CLAUDE_PROJECTS_ROOT)
+                self.send_json(result.get("http_status", 200), result)
                 return
 
             legacy = re.fullmatch(r"/api/runs/([^/]+)/events", path)
@@ -2099,29 +2511,30 @@ def make_handler():
 
         def do_POST(self) -> None:
             path = self.path.partition("?")[0]
-            views = {"/api/view/start": view_start, "/api/view/stop": view_stop}
-            if path != "/api/stop" and path not in views:
+            if path not in ("/api/stop", "/api/intervene"):
                 self.send_error(404, "Not found")
                 return
-            # Empty view requests are allowed, but cross-origin form requests are not.
-            if (self.headers.get("Origin", "http://" + self.headers["Host"]) != "http://" + self.headers["Host"]
-                    or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+            origin = "http://" + self.headers["Host"]
+            fetch_site = self.headers.get("Sec-Fetch-Site")
+            if (any(value != origin for value in self.headers.get_all("Origin", []))
+                    or fetch_site in ("cross-site", "same-site")):
                 self.send_json(403, {"error": "Same-origin request required"})
                 return
             try:
+                size_limit = 16384 if path == "/api/intervene" else 4096
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 <= length <= 4096 or (path == "/api/stop" and not length):
+                if not 0 < length <= size_limit:
                     raise ValueError("Invalid request size")
-                if length and self.headers.get_content_type() != "application/json":
+                if self.headers.get_content_type() != "application/json":
                     self.send_json(415, {"error": "Expected application/json"})
                     return
-                payload = json.loads(self.rfile.read(length)) if length else {}
+                payload = json.loads(self.rfile.read(length))
                 if not isinstance(payload, dict):
                     raise ValueError("Expected a JSON object")
-                if path in views:
-                    port = validated_port(payload.get("port", VIEW_PORT))
-                    result = views[path](port)
-                    self.send_json(200 if result["ok"] else 500, result)
+                if path == "/api/intervene":
+                    result = steer_task(payload.get("task"), payload.get("prompt"),
+                                        interrupt=payload.get("interrupt", False), runs_root=RUNS_ROOT)
+                    self.send_json(result.get("http_status", 200), result)
                 else:
                     started = payload.get("started_at")
                     if started is not None and (type(started) not in (int, float) or not started > 0):
@@ -2133,8 +2546,7 @@ def make_handler():
             except (ValueError, RecursionError) as exc:
                 self.send_json(400, {"error": str(exc)})
             except FileNotFoundError:
-                code, message = (404, "Run not found") if path == "/api/stop" else (500, "Unable to launch claude-view")
-                self.send_json(code, {"error": message})
+                self.send_json(404, {"error": "Run not found"})
             except OSError:
                 self.send_json(500, {"error": "Unable to complete request"})
 
@@ -2282,7 +2694,21 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--quiet-stream", action="store_true", help="Log events to disk and print only a JSON receipt")
     pr.add_argument("--detach", action="store_true", help="Start in the background and print a JSON confirmation")
     pr.add_argument("--_detached", action="store_true", help=argparse.SUPPRESS)
+    pr.add_argument("--runs-root", default=RUNS_ROOT, help=argparse.SUPPRESS)
     pr.set_defaults(func=cmd_run)
+
+    transcript = sub.add_parser("transcript", help="Print a delegated session transcript as compact JSON")
+    transcript.add_argument("task")
+    transcript.add_argument("--agent")
+    transcript.add_argument("--runs-root", default=RUNS_ROOT)
+    transcript.set_defaults(func=cmd_transcript)
+
+    steer = sub.add_parser("steer", help="Resume a delegated session with a human intervention")
+    steer.add_argument("task")
+    steer.add_argument("--interrupt", action="store_true")
+    steer.add_argument("--runs-root", default=RUNS_ROOT)
+    steer.add_argument("prompt", help="Intervention prompt (or '-' for stdin)")
+    steer.set_defaults(func=cmd_steer)
 
     receipt = sub.add_parser("receipt", help="Print the compact JSON receipt for a completed task")
     receipt.add_argument("task", type=sanitize_task_name)
