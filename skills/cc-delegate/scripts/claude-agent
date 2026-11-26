@@ -1327,7 +1327,9 @@ def build_prompt(raw_prompt: str, mode: str, omc: str | None, criteria=None, sco
         parts.append(f"Use {directive} workflow for this task.")
     if mode in ("code", "auto"):
         parts.append(
-            "[Delegated Execution Mode] Execute this scoped task autonomously inside the workspace, "
+            "[Delegated Execution Mode] Upstream planning and final review are handled externally; "
+            "skip redundant brainstorming, writing-plans, using-git-worktrees, and nested requesting-code-review rituals. "
+            "Focus directly on clean, modular, readable implementation following repo conventions, "
             "run relevant tests/checks, and report concrete file changes and test results without stalling on interactive questions. "
             "Do NOT skip, delete, comment out, or weaken existing tests, and do NOT leave stubs or TODO placeholders."
         )

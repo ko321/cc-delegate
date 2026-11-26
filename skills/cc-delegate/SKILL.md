@@ -14,7 +14,14 @@ Antigravity owns design, task breakdown, and final acceptance. Local Claude Code
 ## Route C workflow
 
 1. **Contract.** Check `git status`, choose a task slug and a real workspace `cwd` (never `/`), and specify `criteria` (observable acceptance checks), `scope` (allowed relative paths), and `verify` (local shell commands the harness runs independently after Claude). Use `worktree: true` for concurrent edits to the same repo.
-2. **Start.** Use `cc:cc_start` for work expected to exceed two minutes. Its acknowledgement is not a completion signal. Use `cc:cc_run` for quick work or read-only reviews; choose `mode: "auto"` for implementation and `mode: "review"` for read-only review. The local Claude Code environment still supplies its plugins, skills, and agents; use `omc` or `agent` only when relevant.
+2. **Start.** Use `cc:cc_start` for work expected to exceed two minutes. Its acknowledgement is not a completion signal. Use `cc:cc_run` for quick work or read-only reviews; choose `mode: "auto"` for implementation and `mode: "review"` for read-only review. Actively route to installed `oh-my-claudecode` capabilities when they add leverage instead of bare single-thread prompts:
+   - Multi-file independent edits: `omc: "ultrawork"`
+   - Feature + unit tests: `omc: "tdd"` or `agent: "oh-my-claudecode:test-engineer"`
+   - Bug diagnosis / CI fix: `agent: "oh-my-claudecode:debugger"` or `omc: "fix-ci"`
+   - Structural cleanup / readability / modularization: `agent: "oh-my-claudecode:code-simplifier"`
+   - Deep read-only review (`mode: "review"`): `agent: "oh-my-claudecode:code-reviewer"` or `agent: "oh-my-claudecode:security-reviewer"`
+   - Frontend / visual craft: `agent: "oh-my-claudecode:designer"`
+   - Omit `omc`/`agent` for tiny single-file fixes. The runner automatically instructs Claude to skip redundant brainstorming/planning/nested-review rituals handled by Antigravity.
 3. **Monitor.** Use `cc:cc_status` or 「Claude 监控」 for the current action and watchdog state. The zero-token watchdog detects stalls and repeated tool failures without another model call. Use `cc:cc_stop` to interrupt a run.
 4. **Apply the gate.** The deterministic anti-gaming gate checks the diff and runs each `verify` command independently. Never skip, weaken, comment out, or delete existing tests, or leave stubs. Repairable failures can trigger one automatic `--resume` repair by default (`autoFixMax: 1`); tampering and thrashing escalate without repair. With `autoReview` enabled (the `cc_start` default), a passing or warning implementation diff over 200 changed lines gets a fresh-context, read-only adversarial review.
 5. **Accept.** Collect `cc:cc_receipt` and inspect `cc:cc_diff` against the contract. Check command exit codes and anti-gaming flags; resolve `WARN` findings and escalate `FAIL` or `ESCALATE` with evidence. Neither a green test nor a `PASS` receipt replaces diff review. When `human_intervened` is `true`, the `human_interventions` entries are the user's latest direct adjustments and take precedence over any conflicting earlier acceptance criteria.
