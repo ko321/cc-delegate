@@ -1,6 +1,6 @@
 {
   "name": "cc-delegate",
   "displayName": "CC Delegate",
-  "description": "Brain-and-hands delegation plugin: Antigravity handles design, planning, and diff acceptance while proactively delegating coding, refactoring, and test/lint execution to local Claude Code via MCP/claude-agent with a native right-sidebar monitor.",
-  "version": "2.0.0"
+  "description": "Delegate coding to local Claude Code with async receipts, four-layer verification, and an on-demand claude-view control plane.",
+  "version": "3.0.0"
 }

@@ -1,105 +1,64 @@
 ---
 name: cc-delegate
-description: Proactively delegate coding, feature implementation, refactoring, unit test writing/running/fixing, lint/build fixes, and cross-model code review to the local CLI runner (cc_run MCP / claude-agent) while Antigravity leads design, planning, and final diff acceptance. Use proactively whenever user asks to implement features, refactor code, write/run/fix tests, fix build or lint errors, or says "写代码 / 实现功能 / 重构 / 写单测 / 跑测试 / 修单测 / 修报错 / 跑 lint / 交叉 review", or mentions claude-agent / Claude Code. Do NOT use for trivial 1-2 line edits, pure Q&A, Argos/TEA/ERA/RDS/Lark queries, or instead of /swarm, /teamwork, /boost, or /plan.
-compatibility: Requires local claude CLI >= 2.1, Node >= 20, Python 3.12+, macOS/Linux
+description: Use when Antigravity needs to delegate substantial local coding, refactoring, test or build fixes, or cross-model code review to Claude Code, or when the user mentions claude-agent. Triggers include 写代码, 实现功能, 重构, 写单测, 跑测试, 修报错, and 交叉 review.
+compatibility: Requires local Claude Code CLI 2.1+, Node.js 20+, Python 3.12+, and macOS or Linux. On-demand claude-view requires npx; Git is recommended for diff acceptance.
 metadata:
-  version: "2.0.0"
+  version: "3.0.0"
   category: productivity
 ---
 
 # Brain-and-Hands Delegation (`cc-delegate`)
 
-Use Antigravity as the **Brain** (design, planning, task splitting, final `git diff` acceptance) and local Claude Code (`cc_run` MCP or `claude-agent` CLI) as the **Hands** (coding, running tests/linters/builds, fixing test failures, cross-model diff review).
+Antigravity owns design, task breakdown, and final acceptance. Local Claude Code implements or reviews within the agreed workspace. Keep trivial edits, Q&A, design, and service queries in Antigravity. Do not replace `/swarm`, `/teamwork`, `/boost`, `/plan`, or `superpowers`.
 
-This plugin is completely additive and **never replaces or alters** `/swarm`, `/teamwork`, `/boost`, `/plan`, or `superpowers`.
+## Route C workflow
 
----
+1. **Contract.** Check `git status`, choose a task slug and a real workspace `cwd` (never `/`), and specify `criteria` (observable acceptance checks), `scope` (allowed relative paths), and `verify` (local shell commands the harness runs independently after Claude). Use `worktree: true` for concurrent edits to the same repo.
+2. **Start.** Use `cc:cc_start` for work expected to exceed two minutes. Its acknowledgement is not a completion signal. Use `cc:cc_run` for quick work or read-only reviews; choose `mode: "auto"` for implementation and `mode: "review"` for read-only review. The local Claude Code environment still supplies its plugins, skills, and agents; use `omc` or `agent` only when relevant.
+3. **Monitor.** Use `cc:cc_status` or 「Claude 监控」 for the current action and watchdog state. The zero-token watchdog detects stalls and repeated tool failures without another model call. Use `cc:cc_stop` to interrupt a run.
+4. **Apply the gate.** The deterministic anti-gaming gate checks the diff and runs each `verify` command independently. Never skip, weaken, comment out, or delete existing tests, or leave stubs. Repairable failures can trigger one automatic `--resume` repair by default (`autoFixMax: 1`); tampering and thrashing escalate without repair. With `autoReview` enabled (the `cc_start` default), a passing or warning implementation diff over 200 changed lines gets a fresh-context, read-only adversarial review.
+5. **Accept.** Collect `cc:cc_receipt` and inspect `cc:cc_diff` against the contract. Check command exit codes and anti-gaming flags; resolve `WARN` findings and escalate `FAIL` or `ESCALATE` with evidence. Neither a green test nor a `PASS` receipt replaces diff review.
+6. **Inspect on demand.** Use 「打开 claude-view」 in 「Claude 监控」 or run `claude-agent view-start`. The viewer is not started by task delegation; use `claude-agent view-status` and `claude-agent view-stop` to check or stop it. Its default URL is `http://127.0.0.1:47892`.
 
-## Core Rules
+## Boundaries
 
-1. **NEVER pass `--model` or `--effort` unless the user explicitly asks.**
-   Always inherit the user's own model and Magpie proxy from `~/.claude/settings.json`.
-2. **Always pass a valid workspace `cwd`.**
-   Never run from `/`; OMC hooks require a real project/workspace directory.
-3. **Default to `mode: "auto"` for implementation & tests; `mode: "review"` for read-only review.**
-   - User explicitly authorized running local workspace test/lint/build commands automatically under `auto`.
-   - Still forbid destructive or remote mutations (`git push --force`, `rm -rf`, production DB/service writes).
-4. **Open-ended access to ALL local Claude Code capabilities.**
-   `claude-agent` inherits the user's full local ecosystem (all plugins, slash commands, `~/.claude/skills/*`, subagents, LSP/MCP tools — including `oh-my-claudecode`, `superpowers`, `mattpocock-skills`, `andrej-karpathy-skills`, etc.). Never treat examples as a closed list. Decide per task whether to:
-   - Pass `omc: "<any-workflow>"`, `agent: "<any-agent>"`, or invoke any Claude Code skill/slash command in the prompt *(non-exhaustive examples only: `tdd`, `execute`, `fix-ci`, `debug`, `blast-radius`, `verify`, `karpathy-guidelines`, `oh-my-claudecode:test-engineer`, `oh-my-claudecode:verifier`)*;
-   - Let Claude Code's own harness dynamically pick the best matching skill/plugin/tool; or
-   - Omit heavy orchestration on small single-file tasks to minimize proxy latency.
-5. **Resumable milestones + live native monitoring.**
-   - Default watchdog: `idleTimeout=600s` (10 min with active child-process & session `.jsonl` liveness check), `toolTimeout=600s`, `maxTime=0` (unlimited total time), `retries=0` (never silently respawn behind the user's back).
-   - Reuse the same `task` slug with `resume: true` so Claude preserves context across steps.
-   - Update Antigravity's `update_steps` and `update_focus`. Live progress, colored inline Git Diff, and one-click Stop are always available in Antigravity's right-sidebar **「Claude 监控」** panel (or via `claude-agent tail <task> -f` / `claude-agent ui`).
-6. **Stop-iterating rule (Quality Gate).**
-   Allow at most **2** `--resume` fix rounds per milestone if tests or diff checks keep failing. After 2 failed rounds, stop delegating and either finish directly in Antigravity or escalate to the user with exact failure evidence.
-
----
-
-## Standard Workflow
-
-1. **Plan First (Antigravity)**: Align design/constraints (`/grill-me`, `codebase-design`, `/plan`), check `git status`, and set `worktree: true` if running concurrent tasks on the same repo.
-2. **Delegate via MCP (Primary) or `claude-agent` CLI (Fallback)**:
-   - **MCP (`cc_run`)**: zero shell-escaping, returns a `<= 4KB` structured summary directly:
-     ```json
-     {
-       "task": "feature-step-1",
-       "cwd": "/path/to/repo",
-       "mode": "auto",
-       "prompt": "Implement Step 1 per PLAN.md: scope, allowed files, and test command to run"
-     }
-     ```
-     Other MCP tools: `cc_status`, `cc_diff`, `cc_stop`.
-   - **CLI Fallback**:
-     ```bash
-     claude-agent run --task "feature-step-1" --cwd "/path/to/repo" --mode auto \
-       "Implement Step 1 per PLAN.md: scope, allowed files, and test command to run"
-     ```
-3. **Final Acceptance (Antigravity)**: Inspect `cc_diff` (or `git diff`) and reported test results; do not redundantly re-run heavy tests that already passed unless the diff looks suspicious.
-
----
+- Inherit the model and effort configured in `~/.claude/settings.json`. Never add `model` or `effort` to MCP calls or schemas. Only forward `--model` or `--effort` when the CLI caller explicitly supplied that flag; never add either to the fresh review call.
+- Run authorized local workspace checks only. No destructive commands, force-pushes, or production writes. Keep watchdog retry settings distinct from the one-round auto-fix budget; do not loop on an escalated receipt.
 
 ## Examples
 
-### Example 1: Implement Feature & Run Unit Tests
-User says: *"实现一个缓存淘汰模块并跑通单测"*
-Actions:
-1. Antigravity confirms design, module boundaries, and target test command.
-2. Call `cc_run` with `{ task: "cache-eviction", cwd: REPO, mode: "auto", omc: "tdd", prompt: "Implement LRU eviction in src/cache.py and verify with pytest tests/test_cache.py" }`.
-3. Call `cc_diff` / inspect `git diff` + test summary, report acceptance to user.
-Result: Feature implemented and unit-tested with live visibility in 「Claude 监控」.
+**Implement and verify a cache change:** Call `cc:cc_start` with the actual repository path for `cwd`:
 
-### Example 2: Fix Failing Tests / Lint
-User says: *"帮我修一下这几个挂掉的单测和 lint"*
-Actions:
-1. Call `cc_run` with `{ task: "fix-tests", cwd: REPO, mode: "auto", omc: "fix-ci", prompt: "Fix failing tests in tests/test_api.py and lint issues; run pytest and ruff check" }`.
-2. Review diff (at most 2 `resume: true` correction rounds if needed).
-Result: Tests and linter green; diff verified.
+```json
+{
+  "task": "cache-eviction",
+  "cwd": "/path/to/repo",
+  "mode": "auto",
+  "prompt": "Implement LRU eviction and cover eviction order with a unit test.",
+  "criteria": ["Reading a key makes it the most recently used entry"],
+  "scope": ["src/cache/", "tests/test_cache.py"],
+  "verify": ["python -m pytest tests/test_cache.py"]
+}
+```
 
-### Example 3: Read-Only Cross-Model Diff Review
-User says: *"让 Claude 交叉 review 一下我当前的改动"*
-Actions:
-1. Call `cc_run` with `{ task: "diff-review", cwd: REPO, mode: "review", prompt: "Review current git diff for bugs, edge cases, and regressions with file paths and line numbers" }`.
-Result: Findings summarized cleanly without modifying workspace files.
+Follow with `cc:cc_receipt` and `cc:cc_diff` for `cache-eviction`. If MCP is unavailable, use the CLI from the repository:
 
----
+```bash
+claude-agent run --task cache-eviction --cwd "$PWD" --mode auto --detach --quiet-stream --no-ui \
+  --scope src/cache/ --scope tests/test_cache.py \
+  --criteria 'Reading a key makes it the most recently used entry' \
+  --verify 'python -m pytest tests/test_cache.py' \
+  'Implement LRU eviction and cover eviction order with a unit test.'
+claude-agent receipt cache-eviction
+claude-agent diff cache-eviction
+```
+
+**Quick read-only review:** Call `cc:cc_run` with `mode: "review"` and the actual `cwd`; ask for regression findings with file paths and line numbers, without changing files.
 
 ## Troubleshooting
 
-- **Error: Exit code `124` (`stalled`)**
-  - **Cause**: Both LLM stream output AND liveness checks (no active child processes and no `.jsonl` update) stayed idle past 600s.
-  - **Solution**: Inspect `cc_diff` (`git status`/`git diff`). Offer to resume (`resume: true`) or advise the user to switch models in `~/.claude/settings.json` if the upstream proxy repeatedly hangs.
-
-- **Error: Command rejected under `mode: "auto"`**
-  - **Cause**: Attempted command fell outside workspace safety bounds or hit a local deny rule.
-  - **Solution**: Inspect error details in `claude-agent tail <task>`, narrow the command to local workspace checks, or run the safe check from Antigravity.
-
-- **Error: Concurrent session file conflicts in same repository**
-  - **Cause**: Two Antigravity sessions editing the same working tree simultaneously.
-  - **Solution**: Pass `worktree: true` to `cc_run` / `--worktree` to `claude-agent run`.
-
-- **Error: CLI auth or proxy unreachable**
-  - **Cause**: Local Claude CLI auth expired or Magpie endpoint down.
-  - **Solution**: Run `claude doctor` to verify CLI and proxy health.
+- **Receipt not ready:** Check `cc:cc_status` or `claude-agent tail <task> -f`; the receipt is written after verification and any review finish.
+- **Stalled (exit 124):** Inspect the last substantive action and diff before resuming. Idle and tool watchdogs default to 600 seconds; watchdog retries default to zero.
+- **Verification failed:** Read the failing command, exit code, and output tail in the receipt. Do not rerun with a weaker command or accept a changed test solely because it passes.
+- **No native sidebar:** Use `claude-agent ui --no-open` and open its loopback URL manually. If the receipt or view endpoints return 404 after an upgrade, restart the standalone server with `claude-agent ui-stop` followed by `claude-agent ui --no-open` (use the same `--port` if customized).
+- **claude-view fails to start:** Check `claude-agent view-status` and `claude_view.log` in the plugin's sidecar data directory.

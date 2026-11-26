@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { opendirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -17,42 +17,40 @@ function isPidAlive(pid) {
 
 function main() {
   try {
-    let modelName = 'default';
-    const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
-    if (existsSync(settingsPath)) {
-      try {
-        const cfg = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-        if (typeof cfg?.model === 'string' && cfg.model.trim()) {
-          modelName = cfg.model.trim();
-        }
-      } catch {
-        // Ignore malformed settings
-      }
-    }
-
     const runsRoot = path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'cc-delegate', 'runs');
     let activeCount = 0;
-    const resumable = [];
-    if (existsSync(runsRoot)) {
-      for (const name of readdirSync(runsRoot)) {
-        const stFile = path.join(runsRoot, name, 'state.json');
-        if (!existsSync(stFile)) continue;
+    let resumableCount = 0;
+    let partial = false;
+    let dir;
+    try {
+      dir = opendirSync(runsRoot);
+      // Keep startup bounded even if the run directory has years of history.
+      const deadline = performance.now() + 10;
+      for (let entry, count = 0; (entry = dir.readSync()); count++) {
+        if (count >= 128 || performance.now() >= deadline) {
+          partial = true;
+          break;
+        }
+        if (!entry.isDirectory()) continue;
         try {
-          const st = JSON.parse(readFileSync(stFile, 'utf-8'));
-          const alive = isPidAlive(st.runner_pid) || isPidAlive(st.pid);
-          if (ACTIVE_STATUSES.has(st.status) && alive) {
+          const st = JSON.parse(readFileSync(path.join(runsRoot, entry.name, 'state.json'), 'utf-8'));
+          if (ACTIVE_STATUSES.has(st.status) && (isPidAlive(st.runner_pid) || isPidAlive(st.pid))) {
             activeCount += 1;
           } else if (RESUMABLE_STATUSES.has(st.status) && st.session_id) {
-            resumable.push(st.task || name);
+            resumableCount += 1;
           }
         } catch {
-          // Ignore malformed run state
+          // Ignore missing or malformed run state.
         }
       }
+    } catch (err) {
+      if (err.code !== 'ENOENT') partial = true;
+    } finally {
+      dir?.closeSync();
     }
 
-    const resumableLabel = resumable.length ? resumable.slice(0, 5).join(',') : 'none';
-    const msg = `[cc-delegate] ready | claude-settings-model=${modelName} | active=${activeCount} | resumable=${resumableLabel}`;
+    // Inject only counts, not settings values, task names or session IDs.
+    const msg = `[cc-delegate v3.0.0] ready | active=${activeCount} | resumable=${resumableCount}${partial ? ' | scan=partial; use cc_status' : ''}`;
     process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: msg } }] }) + '\n');
   } catch {
     process.stdout.write('{}\n');

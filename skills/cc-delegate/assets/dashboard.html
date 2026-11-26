@@ -7,555 +7,614 @@
 <script src="/preload.js" onerror="void 0"></script>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #121316;
     --panel: #191b20;
-    --panel-2: #21242c;
-    --border: #262933;
-    --border-soft: #313543;
+    --raised: #21242c;
+    --border: #313543;
     --text: #e6e8ec;
-    --muted: #939aa9;
-    --dim: #636b7a;
-    --emerald: #34d399;
-    --emerald-bg: rgba(52, 211, 153, 0.13);
+    --muted: #a5acba;
+    --green: #34d399;
     --blue: #60a5fa;
-    --blue-bg: rgba(96, 165, 250, 0.14);
     --amber: #fbbf24;
-    --amber-bg: rgba(251, 191, 36, 0.13);
     --rose: #fb7185;
-    --rose-bg: rgba(251, 113, 133, 0.14);
     --purple: #a78bfa;
-    --purple-bg: rgba(167, 139, 250, 0.14);
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
-  html, body {
-    margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
-    font-family: var(--sans); font-size: 13px; line-height: 1.5;
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; color: var(--text); background: var(--bg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
   }
-  .layout { display: grid; grid-template-columns: 270px 1fr; height: 100vh; overflow: hidden; }
-  .sidebar {
-    background: var(--panel); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; overflow: hidden; min-width: 0;
+  h1, h2, h3, p, pre, dl, dd { margin: 0; }
+  h1 { font-size: 15px; }
+  h2 { font-size: 18px; }
+  h3 { font-size: 14px; }
+  code, pre, .mono { font-family: var(--mono); }
+  code, pre { overflow-wrap: anywhere; }
+  a { color: var(--blue); }
+  button {
+    color: var(--text); background: var(--raised); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer;
   }
-  .sidebar-header {
-    padding: 12px 14px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  }
-  .brand { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 8px; }
-  .dot-live {
-    width: 8px; height: 8px; border-radius: 50%; background: var(--emerald);
-    box-shadow: 0 0 8px var(--emerald); flex-shrink: 0;
-  }
-  .runs-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-  .run-card {
-    padding: 9px 10px; border-radius: 8px; border: 1px solid transparent;
-    background: rgba(255,255,255,0.02); cursor: pointer; transition: all 0.12s ease;
-  }
-  .run-card:hover { background: var(--panel-2); border-color: var(--border-soft); }
-  .run-card.active { background: var(--panel-2); border-color: var(--blue); }
-  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
-  .run-name { font-weight: 600; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .run-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--muted); font-family: var(--mono); }
-  .badge {
-    display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px;
-    border-radius: 999px; font-size: 11px; font-weight: 500; font-family: var(--mono); white-space: nowrap;
-  }
-  .badge-done { color: var(--emerald); background: var(--emerald-bg); }
-  .badge-running, .badge-waiting_model, .badge-tool_running { color: var(--blue); background: var(--blue-bg); }
-  .badge-retrying { color: var(--amber); background: var(--amber-bg); }
-  .badge-stalled, .badge-timeout, .badge-failed, .badge-stopped { color: var(--rose); background: var(--rose-bg); }
-  .badge-unknown { color: var(--muted); background: rgba(255,255,255,0.06); }
-  .badge-mode { color: var(--purple); background: var(--purple-bg); }
-
-  .main { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  .danger { color: var(--rose); }
+  .muted, .empty { color: var(--muted); }
+  .empty { padding: 16px 0; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .spread { justify-content: space-between; }
   .topbar {
-    padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--panel);
-    display: flex; flex-direction: column; gap: 9px;
+    position: sticky; top: 0; z-index: 1; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
   }
-  .hero-card {
-    background: linear-gradient(135deg, rgba(96,165,250,0.09), rgba(167,139,250,0.06));
-    border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px;
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  }
-  .hero-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .hero-action { font-size: 13px; font-weight: 600; color: var(--text); word-break: break-word; margin-top: 2px; }
-  .btn-stop {
-    background: var(--rose-bg); color: var(--rose); border: 1px solid rgba(251,113,133,0.4);
-    border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
-    white-space: nowrap;
-  }
-  .btn-stop:hover { background: rgba(251,113,133,0.22); }
-  .btn-stop:disabled { opacity: 0.5; cursor: not-allowed; }
-  .metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px; }
-  .metric { background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 6px 9px; min-width: 0; }
-  .metric-label { font-size: 10px; color: var(--dim); }
-  .metric-val { font-family: var(--mono); font-size: 11.5px; color: var(--text); margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .metric-val.clickable { cursor: pointer; color: var(--blue); }
-  .watchdog-box {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px;
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  }
-  .gauge-track { flex: 1; min-width: 100px; height: 5px; background: #262932; border-radius: 999px; overflow: hidden; }
-  .gauge-fill { height: 100%; transition: width 0.3s ease, background 0.3s ease; }
+  .view-state { color: var(--muted); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .view-state.running .dot { color: var(--green); }
+  .view-state.starting .dot { color: var(--amber); }
+  .notice { color: var(--amber); font-size: 12px; overflow-wrap: anywhere; }
+  .view-widget a, .view-widget button, .run-actions button { font-size: 12px; }
 
-  .toolbar {
-    padding: 8px 14px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  }
-  .pills { display: flex; gap: 5px; flex-wrap: wrap; }
-  .pill {
-    background: transparent; border: 1px solid var(--border); color: var(--muted);
-    padding: 3px 9px; border-radius: 999px; cursor: pointer; font-size: 11.5px;
-  }
-  .pill.active { background: var(--blue-bg); border-color: var(--blue); color: var(--blue); }
-  .content { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
-  .timeline { display: flex; flex-direction: column; gap: 6px; }
-  .ev { background: var(--panel); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; }
-  .ev-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-  .ev-ts { font-family: var(--mono); font-size: 11px; color: var(--dim); }
-  .ev-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: rgba(255,255,255,0.05); color: var(--muted); }
-  .ev-sub { font-family: var(--mono); font-size: 10px; color: var(--purple); background: var(--purple-bg); padding: 1px 5px; border-radius: 4px; }
-  .ev-summary { font-size: 12.5px; color: var(--text); word-break: break-word; flex: 1; }
-  .ev-warn { border-color: rgba(251, 191, 36, 0.38); }
-  .ev-err { border-color: rgba(251, 113, 133, 0.45); }
-  .ev-detail {
-    margin-top: 6px; padding: 8px; background: var(--bg); border-radius: 5px;
-    font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: pre-wrap; word-break: break-word;
-    display: none; max-height: 260px; overflow-y: auto;
-  }
-  .ev.open .ev-detail { display: block; }
-  .ev-toggle { font-size: 11px; color: var(--blue); cursor: pointer; user-select: none; }
+  .layout { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); min-height: calc(100vh - 56px); }
+  .sidebar { padding: 12px; background: var(--panel); border-right: 1px solid var(--border); min-width: 0; }
+  .sidebar h2 { font-size: 13px; }
+  #run-count { font-size: 12px; }
+  .runs-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .run-card { min-width: 0; padding: 8px; text-align: left; }
+  .run-card[aria-pressed="true"] { border-color: var(--blue); }
+  .run-name { display: block; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { border-radius: 4px; padding: 1px 6px; font: 600 11px/1.6 var(--mono); white-space: nowrap; }
+  .tone-green { color: var(--green); background: rgb(52 211 153 / 10%); }
+  .tone-blue { color: var(--blue); background: rgb(96 165 250 / 10%); }
+  .tone-amber { color: var(--amber); background: rgb(251 191 36 / 10%); }
+  .tone-rose { color: var(--rose); background: rgb(251 113 133 / 10%); }
+  .tone-purple { color: var(--purple); background: rgb(167 139 250 / 10%); }
+  .tone-muted { color: var(--muted); background: var(--raised); }
 
-  .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
-  .box-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
-  .box-title { font-size: 12px; font-weight: 600; color: var(--muted); }
-  .pre-box {
-    margin-top: 8px; font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--bg);
-    padding: 8px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow-y: auto;
+  main { width: 100%; max-width: 1120px; min-width: 0; padding: 16px; }
+  #sel-title, #sel-cwd { overflow-wrap: anywhere; }
+  #sel-cwd { color: var(--muted); font-size: 12px; margin: 3px 0 8px; }
+  .hero-card, .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .hero-card, .tabs, .tab-panel { margin-top: 12px; }
+  .hero-card > section:not([hidden]) { margin-top: 12px; }
+  .hero-card h3 { color: var(--muted); }
+  #hero-action { font-weight: 600; overflow-wrap: anywhere; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; margin-top: 8px; }
+  .metrics dt { color: var(--muted); font-size: 12px; }
+  .metrics dd { font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
+  .watchdog { margin-top: 8px; font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
+  progress { width: 100%; height: 7px; accent-color: var(--blue); }
+  .evidence-block { border-top: 1px solid var(--border); padding-top: 10px; }
+  .check, .flag { padding: 7px 0; }
+  .check + .check, .flag + .flag { border-top: 1px solid var(--border); }
+  .check summary, .event summary { cursor: pointer; }
+  .check code, .flag p, #review-summary { overflow-wrap: anywhere; }
+  #review-summary { white-space: pre-wrap; }
+  .output {
+    margin-top: 6px; padding: 8px; max-height: 260px; overflow: auto;
+    background: var(--bg); border-radius: 6px; white-space: pre-wrap; font-size: 12px;
   }
-  .diff-line { display: block; padding: 0 4px; }
-  .diff-add { color: var(--emerald); background: rgba(52, 211, 153, 0.08); }
-  .diff-del { color: var(--rose); background: rgba(251, 113, 133, 0.08); }
+  .tabs { border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .tab, .pill { background: transparent; color: var(--muted); font-size: 12px; }
+  .tab[aria-selected="true"], .pill[aria-pressed="true"] { color: var(--blue); border-color: var(--blue); background: var(--raised); }
+  .tab-panel h3 + p, .tab-panel h3 + ul { margin-top: 6px; }
+  .tab-panel ul { overflow-wrap: anywhere; padding-left: 22px; }
+  .tab-panel h3:not(:first-child) { margin-top: 12px; }
+  #diff-body { max-height: 65vh; }
+  .diff-line { display: block; min-height: 1.5em; }
+  .diff-add { color: var(--green); background: rgb(52 211 153 / 8%); }
+  .diff-del { color: var(--rose); background: rgb(251 113 133 / 8%); }
   .diff-hunk { color: var(--blue); }
-  .empty { color: var(--dim); text-align: center; padding: 28px 16px; font-size: 12.5px; }
-  label.toggle { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11.5px; cursor: pointer; }
-
-  @media (max-width: 720px) {
-    .layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
-    .sidebar { border-right: none; border-bottom: 1px solid var(--border); max-height: 145px; }
-    .runs-list { flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: 6px 8px; }
-    .run-card { min-width: 195px; max-width: 220px; flex-shrink: 0; }
+  .diff-file { color: var(--purple); font-weight: 600; }
+  #timeline { display: grid; align-content: start; gap: 6px; max-height: 60vh; overflow: auto; margin-top: 8px; padding: 2px; }
+  .event { padding: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
+  .event time { font: 11px var(--mono); color: var(--muted); }
+  label { color: var(--muted); font-size: 12px; }
+  @media (max-width: 680px) {
+    .layout { display: block; }
+    .sidebar { border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 10px; }
+    .runs-list { flex-direction: row; overflow-x: auto; padding: 4px; margin: 2px -4px -4px; }
+    .run-card { flex: 0 0 165px; }
+    .topbar, main { padding: 10px; }
+    #view-status { flex-basis: 100%; }
   }
 </style>
 </head>
 <body>
+<header class="topbar row spread">
+  <h1>Claude 监控 · CC Delegate</h1>
+  <div class="view-widget row">
+    <span class="view-state row" id="view-status" role="status"><span class="dot" aria-hidden="true"></span><span id="view-status-text">claude-view · 47892 · 检查中</span></span>
+    <button type="button" id="view-start">打开 claude-view</button>
+    <a id="view-link" href="http://127.0.0.1:47892" target="_blank" rel="noopener noreferrer" hidden>在浏览器中打开 ↗</a>
+    <button type="button" id="view-stop" class="danger" hidden>停止 view</button>
+    <span id="view-feedback" class="notice" role="status"></span>
+  </div>
+</header>
 <div class="layout">
   <aside class="sidebar">
-    <div class="sidebar-header">
-      <div class="brand"><span class="dot-live"></span> Claude 监控</div>
-      <span id="run-count" style="color:var(--muted);font-family:var(--mono);font-size:11px;">0 任务</span>
-    </div>
-    <div class="runs-list" id="runs-list">
-      <div class="empty">暂无运行记录</div>
-    </div>
+    <div class="row spread"><h2>委派任务</h2><span id="run-count" class="mono muted">0 任务</span></div>
+    <div class="runs-list" id="runs-list"><p class="empty">暂无运行记录</p></div>
   </aside>
-
-  <main class="main">
-    <div class="topbar">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <div style="min-width:0;flex:1;">
-          <span id="sel-title" style="font-weight:600;font-size:14px;font-family:var(--mono);">未选择任务</span>
-          <div id="sel-cwd" style="color:var(--dim);font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
+  <main>
+    <p class="notice" id="poll-error" role="status"></p>
+    <p class="empty" id="no-run">选择任务查看验收门禁与执行进度。</p>
+    <div id="selected-run" hidden>
+      <header>
+        <h2 id="sel-title" class="mono"></h2>
+        <p id="sel-cwd" class="mono"></p>
+        <div class="row spread">
+          <div class="row" id="sel-badges"></div>
+          <div class="row run-actions">
+            <button type="button" id="copy-resume" disabled>复制 <code>claude --resume</code></button>
+            <button type="button" id="btn-stop" class="danger" hidden>停止任务</button>
+          </div>
         </div>
-        <div id="sel-badges" style="display:flex;align-items:center;gap:6px;"></div>
-      </div>
-
-      <div class="hero-card" id="hero-card">
-        <div style="min-width:0;flex:1;">
-          <div class="hero-label">当前正在做什么</div>
-          <div class="hero-action" id="hero-action">等待选择或启动任务...</div>
+        <p id="run-feedback" class="notice" role="status"></p>
+      </header>
+      <section class="hero-card" aria-labelledby="hero-title">
+        <h2 id="hero-title">验收门禁与当前状态</h2>
+        <section id="live-status">
+          <h3>当前正在做什么</h3>
+          <p id="hero-action"></p>
+          <dl class="metrics">
+            <div><dt>执行耗时</dt><dd id="elapsed"></dd></div>
+            <div><dt>轮次 / 重试</dt><dd id="turns"></dd></div>
+            <div><dt>预估费用</dt><dd id="cost"></dd></div>
+            <div><dt>当前模型</dt><dd id="model"></dd></div>
+          </dl>
+          <div class="watchdog" id="watchdog" hidden>
+            <div id="watchdog-text" class="muted"></div>
+            <progress id="watchdog-progress" value="0" max="100" aria-label="看门狗空闲进度"></progress>
+          </div>
+        </section>
+        <section class="evidence-block" id="gate-evidence" hidden></section>
+      </section>
+      <nav class="tabs row" id="tabs" role="tablist" aria-label="任务证据">
+        <button type="button" class="tab" role="tab" id="tab-gate" aria-controls="pane-gate" aria-selected="true" data-tab="gate">门禁详情</button>
+        <button type="button" class="tab" role="tab" id="tab-diff" aria-controls="pane-diff" aria-selected="false" data-tab="diff" tabindex="-1">行内 Diff</button>
+        <button type="button" class="tab" role="tab" id="tab-events" aria-controls="pane-events" aria-selected="false" data-tab="events" tabindex="-1">精简事件流</button>
+      </nav>
+      <section class="tab-panel box" id="pane-gate" role="tabpanel" aria-labelledby="tab-gate" tabindex="0"></section>
+      <section class="tab-panel box" id="pane-diff" role="tabpanel" aria-labelledby="tab-diff" tabindex="0" hidden>
+        <div class="row spread"><h3>工作区改动</h3><button type="button" id="refresh-diff">刷新 Diff</button></div>
+        <pre class="output" id="diff-body"></pre>
+      </section>
+      <section class="tab-panel" id="pane-events" role="tabpanel" aria-labelledby="tab-events" tabindex="0" hidden>
+        <div class="row spread">
+          <div class="row" id="event-filters" aria-label="事件筛选">
+            <button type="button" class="pill" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" class="pill" data-filter="tools" aria-pressed="false">改动/命令</button>
+            <button type="button" class="pill" data-filter="subagents" aria-pressed="false">子代理</button>
+            <button type="button" class="pill" data-filter="messages" aria-pressed="false">对话结论</button>
+            <button type="button" class="pill" data-filter="errors" aria-pressed="false">异常/卡死</button>
+            <button type="button" class="pill" data-filter="heartbeat" aria-pressed="false">心跳</button>
+          </div>
+          <label><input type="checkbox" id="autoscroll" checked> 自动滚底</label>
         </div>
-        <button class="btn-stop" id="btn-stop" style="display:none;" onclick="stopSelected()">⏹ 中止任务</button>
-      </div>
-
-      <div class="metrics-grid" id="metrics-grid"></div>
-
-      <div class="watchdog-box">
-        <span style="font-size:11px;color:var(--muted);font-family:var(--mono);">看门狗</span>
-        <div class="gauge-track"><div class="gauge-fill" id="gauge-fill" style="width:0%;background:var(--emerald);"></div></div>
-        <span id="watchdog-text" style="font-family:var(--mono);font-size:11px;color:var(--muted);">空闲 0s</span>
-      </div>
-    </div>
-
-    <div class="toolbar">
-      <div class="pills" id="filter-pills">
-        <button class="pill active" data-filter="all">全部 <span id="cnt-all">0</span></button>
-        <button class="pill" data-filter="tools">改动/命令 <span id="cnt-tools">0</span></button>
-        <button class="pill" data-filter="subagents">子代理 <span id="cnt-subagents">0</span></button>
-        <button class="pill" data-filter="messages">对话结论 <span id="cnt-messages">0</span></button>
-        <button class="pill" data-filter="errors">异常/卡死 <span id="cnt-errors">0</span></button>
-        <button class="pill" data-filter="heartbeat">心跳 <span id="cnt-heartbeat">0</span></button>
-      </div>
-      <label class="toggle"><input type="checkbox" id="autoscroll" checked> 自动滚底</label>
-    </div>
-
-    <div class="content" id="content">
-      <div class="box" id="diff-panel" style="display:none;">
-        <div class="box-head" onclick="toggleDiff()">
-          <span class="box-title" id="diff-title">📂 代码变更与行内 Diff（点击展开）</span>
-          <span class="ev-toggle" id="diff-toggle-lbl">展开</span>
-        </div>
-        <div class="pre-box" id="diff-body" style="display:none;"></div>
-      </div>
-
-      <div class="box" id="result-panel" style="display:none;">
-        <div class="box-title">📝 最终执行结论</div>
-        <pre class="pre-box" id="result-box"></pre>
-      </div>
-
-      <div class="timeline" id="timeline">
-        <div class="empty">选择左侧任务查看实时执行步骤。</div>
-      </div>
+        <p class="notice" id="events-error" role="status"></p>
+        <div id="timeline"></div>
+      </section>
     </div>
   </main>
 </div>
-
 <script>
 const SIDECAR_TOKEN = new URLSearchParams(location.search).get('token') || '';
+const VIEW_URL = 'http://127.0.0.1:47892';
 const ACTIVE_STATUSES = new Set(['running', 'waiting_model', 'tool_running', 'retrying']);
-const STATUS_ZH = {
-  running: '运行中',
-  waiting_model: '等待模型',
-  tool_running: '执行工具',
-  retrying: '自动续跑',
-  done: '已完成',
-  stalled: '假活卡死',
-  timeout: '已超时',
-  failed: '执行失败',
-  stopped: '已中止',
-  unknown: '已退出'
-};
+const STATUSES = new Map(Object.entries({
+  running: ['运行中', 'blue'], waiting_model: ['等待模型', 'blue'], tool_running: ['执行工具', 'blue'],
+  retrying: ['自动续跑', 'amber'], done: ['已完成', 'green'], stalled: ['假活卡死', 'rose'],
+  timeout: ['已超时', 'rose'], failed: ['执行失败', 'rose'], stopped: ['已中止', 'rose'],
+  thrashing: ['循环失败', 'rose'], unknown: ['已退出', 'muted']
+}));
+const VERDICTS = new Map([['pass', 'green'], ['warn', 'amber'], ['fail', 'rose'], ['escalate', 'rose'], ['running', 'blue']]);
+const FLAG_TONES = new Map([['critical', 'rose'], ['hard', 'purple'], ['warn', 'amber']]);
+const $ = id => document.getElementById(id);
+let runs = [];
+let selected = null;
+let tab = 'gate';
+let filter = 'all';
+let view = {};
+let viewBusy = false;
+let viewVersion = 0;
+let openWhenReady = false;
 
-const appState = {
-  runs: [],
-  selectedTask: null,
-  events: [],
-  lastSeq: 0,
-  filter: 'all',
-  openIds: new Set(),
-  diffOpen: false,
-  diffLoadedTask: null,
-  pollTimer: null
-};
-
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-function fmtDur(sec) {
-  sec = Math.max(0, Math.floor(sec || 0));
-  return `${String(Math.floor(sec / 60)).padStart(2,'0')}:${String(sec % 60).padStart(2,'0')}`;
+function badge(label, tone = 'muted') {
+  return `<span class="badge tone-${tone}">${esc(label)}</span>`;
 }
 
-function shortSummary(text, cwd) {
-  let s = String(text || '');
-  if (cwd) {
-    const p = cwd.replace(/\/+$/, '') + '/';
-    s = s.split(p).join('');
+function statusBadge(status) {
+  return badge(...(STATUSES.get(status) || [status || '未知']));
+}
+
+function gateBadge(run) {
+  const verdict = ACTIVE_STATUSES.has(run.status) ? 'running' : run.gate_verdict;
+  return VERDICTS.has(verdict) ? badge(verdict.toUpperCase(), VERDICTS.get(verdict)) : badge('门禁未记录');
+}
+
+async function api(path, payload) {
+  const opts = { cache: 'no-store', signal: AbortSignal.timeout(payload === undefined ? 8000 : 20000) };
+  if (payload !== undefined) {
+    opts.method = 'POST';
+    opts.headers = { 'Content-Type': 'application/json', ...(SIDECAR_TOKEN ? { 'x-sidecar-token': SIDECAR_TOKEN } : {}) };
+    opts.body = JSON.stringify(payload);
   }
-  return s;
+  const response = await fetch(path, opts);
+  const data = await response.json();
+  if (!response.ok || data?.ok === false) {
+    throw Object.assign(new Error(data?.error || `HTTP ${response.status}`), { status: response.status });
+  }
+  return data;
 }
 
-function statusBadge(st) {
-  const label = STATUS_ZH[st] || st || '未知';
-  return `<span class="badge badge-${esc(st || 'unknown')}">${esc(label)}</span>`;
+function renderView() {
+  $('view-status').classList.toggle('running', Boolean(view.running && view.managed));
+  $('view-status').classList.toggle('starting', Boolean(view.starting));
+  let state = '检查中';
+  if (view.running) state = view.managed ? '运行中' : '端口已响应（非托管）';
+  else if (view.starting) state = '启动中';
+  else if (view.unavailable) state = '状态不可用';
+  else if (view.checked) state = '未启动';
+  $('view-status-text').textContent = `claude-view · 47892 · ${state}`;
+  $('view-start').disabled = viewBusy || Boolean(view.starting);
+  $('view-stop').disabled = viewBusy || !view.managed;
+  $('view-stop').hidden = !view.running && !view.managed;
+  $('view-link').hidden = !view.running;
+  if (view.running && openWhenReady) {
+    openWhenReady = false;
+    // Webviews and popup blockers can deny this; the explicit link remains visible.
+    window.open(VIEW_URL, '_blank', 'noopener,noreferrer');
+  }
 }
 
-function kindLabel(ev) {
-  if (ev.kind === 'init') return '初始化';
-  if (ev.kind === 'tool_use') return '动作';
-  if (ev.kind === 'tool_result') return ev.level === 'error' ? '报错' : '工具完成';
-  if (ev.kind === 'text') return '说明';
-  if (ev.kind === 'result') return '完成总结';
-  if (ev.kind === 'heartbeat') return '心跳';
-  if (ev.kind === 'stalled' || ev.kind === 'timeout' || ev.kind === 'retry') return '看门狗';
-  if (ev.kind === 'stopped') return '中止';
-  return ev.kind || '日志';
+async function refreshView() {
+  const version = viewVersion;
+  if (!viewBusy) {
+    try {
+      const status = await api('/api/view/status');
+      if (version === viewVersion) {
+        view = { ...status, checked: true, starting: !status.running && status.managed };
+        if (!view.running && !view.starting) openWhenReady = false;
+        renderView();
+      }
+    } catch {
+      if (version === viewVersion) { view = { unavailable: true }; renderView(); }
+    }
+  }
+  setTimeout(refreshView, 3000);
+}
+
+async function changeView(start) {
+  if (viewBusy) return;
+  viewVersion++;
+  viewBusy = true;
+  openWhenReady = false;
+  $('view-feedback').textContent = start ? '正在启动…' : '正在停止…';
+  renderView();
+  try {
+    const result = await api(start ? '/api/view/start' : '/api/view/stop', {});
+    if (start) {
+      view = { ...result, checked: true, managed: Boolean(result.managed || result.starting) };
+      openWhenReady = Boolean(result.running || result.starting);
+      $('view-feedback').textContent = result.starting ? '首次启动可能需要更久。' : '';
+    } else {
+      const status = await api('/api/view/status');
+      view = { ...status, checked: true, starting: !status.running && status.managed };
+      $('view-feedback').textContent = status.running ? '端口仍在使用，未停止外部进程。' : '';
+    }
+  } catch (err) {
+    $('view-feedback').textContent = `${start ? '启动' : '停止'}失败：${err.message}`;
+  } finally {
+    viewBusy = false;
+    renderView();
+  }
+}
+
+function taskApi(path, task, startedAt) {
+  const params = new URLSearchParams({ task });
+  if (startedAt != null) params.set('started_at', startedAt);
+  return `${path}?${params}`;
+}
+
+function currentRun() {
+  return runs.find(run => run.task === selected?.task);
+}
+
+function selectRun(run) {
+  if (run?.task === selected?.task && run?.started_at === selected?.startedAt) return;
+  selected = run ? { task: run.task, startedAt: run.started_at, events: [], lastSeq: 0 } : null;
+  $('run-feedback').textContent = '';
+  $('events-error').textContent = '';
+  $('diff-body').textContent = '';
+  renderTimeline();
+  renderSelected(run);
 }
 
 function renderRuns() {
-  document.getElementById('run-count').textContent = `${appState.runs.length} 任务`;
-  const list = document.getElementById('runs-list');
-  if (!appState.runs.length) {
-    list.innerHTML = '<div class="empty">暂无运行记录</div>';
-    return;
+  $('run-count').textContent = `${runs.length} 任务`;
+  const markup = runs.map(run => `<button type="button" class="run-card" data-task="${esc(run.task)}" aria-pressed="${run.task === selected?.task}">
+    <span class="run-name mono">${esc(run.task)}</span><span class="row">${statusBadge(run.status)} ${gateBadge(run)}</span>
+  </button>`).join('') || '<p class="empty">暂无运行记录</p>';
+  if (markup !== renderRuns.markup) {
+    const focusedTask = document.activeElement?.dataset.task;
+    $('runs-list').innerHTML = markup;
+    if (focusedTask) [...$('runs-list').querySelectorAll('button')].find(btn => btn.dataset.task === focusedTask)?.focus();
+    renderRuns.markup = markup;
   }
-  if (!appState.selectedTask || !appState.runs.find(r => r.task === appState.selectedTask)) {
-    appState.selectedTask = appState.runs[0].task;
-    appState.events = [];
-    appState.lastSeq = 0;
-  }
-  list.innerHTML = appState.runs.map(r => {
-    const active = r.task === appState.selectedTask ? 'active' : '';
-    const endTs = ACTIVE_STATUSES.has(r.status) ? (Date.now() / 1000) : (r.updated_at || r.started_at);
-    const elapsed = fmtDur(endTs - (r.started_at || endTs));
-    return `<div class="run-card ${active}" onclick="selectRun('${esc(r.task)}')">
-      <div class="run-top">
-        <span class="run-name">${esc(r.task)}</span>
-        ${statusBadge(r.status)}
-      </div>
-      <div class="run-meta">
-        <span class="badge badge-mode">${esc(r.mode || 'code')}</span>
-        <span>${esc(elapsed)}</span>
-        <span>轮:${r.turns || 0}</span>
-      </div>
-    </div>`;
-  }).join('');
 }
 
-function selectRun(task) {
-  if (appState.selectedTask === task) return;
-  appState.selectedTask = task;
-  appState.events = [];
-  appState.lastSeq = 0;
-  appState.openIds.clear();
-  appState.diffOpen = false;
-  appState.diffLoadedTask = null;
-  document.getElementById('diff-body').style.display = 'none';
-  document.getElementById('diff-toggle-lbl').textContent = '展开';
-  renderRuns();
-  const cur = appState.runs.find(r => r.task === task);
-  if (cur) renderTopbar(cur);
-  fetchEvents(true);
+function renderSelected(run) {
+  $('no-run').hidden = Boolean(run);
+  $('selected-run').hidden = !run;
+  if (!run) return;
+  const active = ACTIVE_STATUSES.has(run.status);
+  $('sel-title').textContent = run.task;
+  $('sel-cwd').textContent = run.cwd || '';
+  $('sel-badges').innerHTML = `${statusBadge(run.status)} ${gateBadge(run)} ${badge(run.mode || 'code', 'purple')}`;
+  $('copy-resume').disabled = !resumeCommand(run);
+  $('btn-stop').hidden = !active;
+  $('btn-stop').disabled = Boolean(selected.stopping || selected.stopRequested);
+  $('hero-action').textContent = relativeText(run.last_action || (active ? '准备中…' : STATUSES.get(run.status)?.[0]), run.cwd);
+  const now = Date.now() / 1000;
+  const end = active ? now : (run.updated_at || run.started_at || now);
+  const seconds = Math.max(0, Math.floor(end - (run.started_at || end)));
+  $('elapsed').textContent = `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  $('turns').textContent = `${run.turns || 0} / ${run.retries_used || 0}`;
+  $('cost').textContent = run.cost_usd != null ? `$${Number(run.cost_usd).toFixed(4)}` : '—';
+  $('model').textContent = run.model || '默认配置';
+  $('watchdog').hidden = !active;
+  if (active) {
+    const tools = Object.values(run.in_flight_tools || {});
+    const limit = (tools.length ? run.tool_timeout : run.idle_timeout) || 600;
+    const idle = Math.max(0, Math.floor(now - (run.last_substantive_at || run.started_at || now)));
+    $('watchdog-progress').value = Math.min(100, 100 * idle / limit);
+    $('watchdog-text').textContent = `看门狗 · 无新输出 ${idle}s / ${limit}s · 心跳 ${run.ping_count || 0}${tools.length ? ' · ' + tools.join(', ') : ''}`;
+  }
+  renderGate(run);
 }
 
-function copySession(sid) {
-  if (sid && sid !== '-') navigator.clipboard?.writeText(sid);
+function relativeText(text, cwd) {
+  return cwd ? String(text || '').split(cwd.replace(/\/+$/, '') + '/').join('') : String(text || '');
+}
+
+function resumeCommand(run) {
+  const sid = run?.session_id || '';
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(sid) ? `claude --resume ${sid}` : '';
+}
+
+async function copyResume() {
+  const selection = selected;
+  const cmd = resumeCommand(currentRun());
+  if (!cmd) return;
+  try {
+    await navigator.clipboard.writeText(cmd);
+    if (selection === selected) $('run-feedback').textContent = `已复制：${cmd}`;
+  } catch {
+    if (selection === selected) window.prompt('复制以下续跑命令：', cmd);
+  }
 }
 
 async function stopSelected() {
-  const task = appState.selectedTask;
-  if (!task) return;
-  const btn = document.getElementById('btn-stop');
-  btn.disabled = true;
-  btn.textContent = '正在中止...';
+  const selection = selected;
+  if (!selection || selection.stopping || selection.stopRequested) return;
+  selection.stopping = true;
+  $('btn-stop').disabled = true;
+  $('run-feedback').textContent = '正在停止任务…';
   try {
-    await fetch('/api/stop', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(SIDECAR_TOKEN ? { 'x-sidecar-token': SIDECAR_TOKEN } : {})
-      },
-      body: JSON.stringify({ task })
-    });
-    await refreshAll(true);
+    await api('/api/stop', { task: selection.task, started_at: selection.startedAt });
+    selection.stopRequested = true;
+    if (selection === selected) $('run-feedback').textContent = '已请求停止任务。';
+  } catch (err) {
+    if (selection === selected) $('run-feedback').textContent = `停止任务失败：${err.message}`;
   } finally {
-    btn.disabled = false;
-    btn.textContent = '⏹ 中止任务';
+    selection.stopping = false;
+    if (selection === selected) $('btn-stop').disabled = Boolean(selection.stopRequested);
   }
 }
 
-function renderTopbar(run) {
-  if (!run) return;
-  document.getElementById('sel-title').textContent = run.task;
-  document.getElementById('sel-cwd').textContent = run.cwd || '';
-  document.getElementById('sel-badges').innerHTML = `${statusBadge(run.status)} <span class="badge badge-mode">${esc(run.mode || 'code')}</span>`;
-
-  const isActive = ACTIVE_STATUSES.has(run.status);
-  const stopBtn = document.getElementById('btn-stop');
-  stopBtn.style.display = isActive ? 'inline-block' : 'none';
-
-  const heroText = shortSummary(run.last_action || (isActive ? '准备中...' : STATUS_ZH[run.status] || run.status), run.cwd);
-  document.getElementById('hero-action').textContent = heroText;
-
-  const endTs = isActive ? (Date.now() / 1000) : (run.updated_at || run.started_at);
-  const elapsed = fmtDur(endTs - (run.started_at || endTs));
-  const cost = run.cost_usd != null ? `$${Number(run.cost_usd).toFixed(4)}` : '-';
-  const sid = run.session_id || '-';
-
-  document.getElementById('metrics-grid').innerHTML = `
-    <div class="metric"><div class="metric-label">当前模型</div><div class="metric-val" title="${esc(run.model || '')}">${esc(run.model || '默认配置')}</div></div>
-    <div class="metric"><div class="metric-label">耗时</div><div class="metric-val">${esc(elapsed)}</div></div>
-    <div class="metric"><div class="metric-label">轮次 / 重试</div><div class="metric-val">${run.turns || 0} / ${run.retries_used || 0}</div></div>
-    <div class="metric"><div class="metric-label">预估费用</div><div class="metric-val">${esc(cost)}</div></div>
-    <div class="metric"><div class="metric-label">Session ID (点击复制)</div><div class="metric-val clickable" onclick="copySession('${esc(sid)}')" title="${esc(sid)}">${esc(sid)}</div></div>
-  `;
-
-  const inFlight = Object.values(run.in_flight_tools || {});
-  const thresh = inFlight.length ? (run.tool_timeout || 600) : (run.idle_timeout || 600);
-  const idle = !isActive ? 0 : Math.max(0, Math.floor((Date.now() / 1000) - (run.last_substantive_at || run.started_at || (Date.now() / 1000))));
-  const pct = Math.min(100, Math.round((idle / Math.max(1, thresh)) * 100));
-  const fill = document.getElementById('gauge-fill');
-  fill.style.width = `${pct}%`;
-  fill.style.background = pct > 75 ? 'var(--rose)' : (pct > 45 ? 'var(--amber)' : 'var(--emerald)');
-
-  const activeTool = inFlight.length ? ` | 执行中: ${inFlight.join(', ')}` : '';
-  document.getElementById('watchdog-text').textContent = !isActive
-    ? `已结束 (${STATUS_ZH[run.status] || run.status}) | pings: ${run.ping_count || 0}`
-    : `无新输出 ${idle}s / ${thresh}s | pings: ${run.ping_count || 0}${activeTool}`;
-
-  const diffPanel = document.getElementById('diff-panel');
-  const hasGit = Boolean(run.git_status || run.git_diff_stat || !isActive);
-  diffPanel.style.display = hasGit ? 'block' : 'none';
-  const changedCnt = run.git_status ? run.git_status.split('\n').filter(Boolean).length : 0;
-  document.getElementById('diff-title').textContent = changedCnt
-    ? `📂 代码变更（${changedCnt} 个文件，点击查看 Diff）`
-    : '📂 代码变更与行内 Diff（点击查看）';
-
-  const resPanel = document.getElementById('result-panel');
-  if (run.final_summary) {
-    resPanel.style.display = 'block';
-    document.getElementById('result-box').textContent = run.final_summary;
-  } else {
-    resPanel.style.display = 'none';
-  }
-}
-
-async function toggleDiff() {
-  appState.diffOpen = !appState.diffOpen;
-  const body = document.getElementById('diff-body');
-  document.getElementById('diff-toggle-lbl').textContent = appState.diffOpen ? '收起' : '展开';
-  body.style.display = appState.diffOpen ? 'block' : 'none';
-  if (appState.diffOpen && appState.selectedTask) {
-    await loadDiff(appState.selectedTask);
-  }
-}
-
-async function loadDiff(task) {
-  const body = document.getElementById('diff-body');
-  body.textContent = '加载中...';
-  try {
-    const res = await fetch('/api/diff?task=' + encodeURIComponent(task));
-    const data = await res.json();
-    const parts = [data.git_status, data.git_diff_stat, data.git_diff].filter(Boolean).join('\n\n');
-    if (!parts) {
-      body.textContent = '（当前工作区无文件变更）';
-      return;
-    }
-    body.innerHTML = parts.split('\n').map(line => {
-      let cls = '';
-      if (line.startsWith('+') && !line.startsWith('+++')) cls = 'diff-add';
-      else if (line.startsWith('-') && !line.startsWith('---')) cls = 'diff-del';
-      else if (line.startsWith('@@') || line.startsWith('diff --git')) cls = 'diff-hunk';
-      return `<span class="diff-line ${cls}">${esc(line)}</span>`;
+function renderGate(run) {
+  const active = ACTIVE_STATUSES.has(run.status);
+  const receipt = selected.receipt;
+  const data = { ...receipt, ...run };
+  const evidence = $('gate-evidence');
+  evidence.hidden = active || !data.gate_verdict;
+  if (!evidence.hidden) {
+    const checks = (data.verify_results || []).map(check => {
+      const heading = `<code>${esc(check.cmd)}</code> ${badge(`退出码 ${check.exit_code} · ${check.passed ? '通过' : '失败'}`, check.passed ? 'green' : 'rose')} <span class="mono muted">${esc(check.duration_ms ?? '—')} ms</span>`;
+      return check.output_tail
+        ? `<details class="check"><summary>${heading}</summary><pre class="output">${esc(check.output_tail)}</pre></details>`
+        : `<div class="check">${heading}</div>`;
     }).join('');
-  } catch {
-    body.textContent = '读取 Diff 失败';
+    const flags = (data.flags || []).map(flag => `<div class="flag">
+      ${badge(flag.severity, FLAG_TONES.get(flag.severity))} <code>${esc(flag.code)}</code>
+      <p>${esc(flag.message)}</p>${flag.files?.length ? `<code class="muted">${esc(flag.files.join(' · '))}</code>` : ''}
+    </div>`).join('');
+    const markup = `<h3>独立验收命令</h3>${checks || '<p class="muted">未记录独立验收命令。</p>'}
+      <h3>Anti-Gaming 检查</h3>${flags || '<p class="muted">未记录异常标记。</p>'}
+      <h3>自动修复 / Adversarial Review</h3>
+      <p>自动修复：<strong>${esc(data.auto_fix_used ?? '—')}</strong> 次</p>
+      <p id="review-summary">${esc(data.review_summary || (data.review_recommended ? '建议打开 claude-view 复核' : '未记录对抗审查结论。'))}</p>`;
+    // Do not close an expanded output tail on each unchanged poll.
+    if (markup !== evidence.markup) { evidence.innerHTML = markup; evidence.markup = markup; }
+  }
+  const files = receipt?.files_changed || [];
+  const lines = data.diff_lines;
+  const criteria = data.criteria || run.criteria || [];
+  const summary = receipt?.claude_summary || run.final_summary;
+  $('pane-gate').innerHTML = `<h3>验收条件</h3>${criteria.length ? `<ul>${criteria.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '<p class="muted">本次任务未设置验收条件。</p>'}
+    <h3>变更范围</h3>${lines ? `<p class="mono">${esc(lines.total)} 行（+${esc(lines.added)} / −${esc(lines.deleted)}）</p>` : '<p class="muted">暂无变更统计。</p>'}
+    ${files.length ? `<ul class="mono">${files.map(file => `<li>${esc(file)}</li>`).join('')}</ul>` : ''}
+    <h3>执行结论</h3>${summary ? `<pre class="output">${esc(summary)}</pre>` : `<p class="muted">${active ? '任务执行中，等待验收回执。' : '暂无执行结论或验收回执。'}</p>`}`;
+}
+
+async function loadReceipt(run) {
+  const selection = selected;
+  if (ACTIVE_STATUSES.has(run.status) || selection.pendingReceipt || selection.receipt) return;
+  selection.pendingReceipt = true;
+  try {
+    selection.receipt = await api(taskApi('/api/receipt', selection.task, selection.startedAt));
+    if (selection === selected) renderGate(currentRun());
+  } catch (err) {
+    if (selection === selected && ![404, 409].includes(err.status)) $('poll-error').textContent = '读取验收回执失败，将重试。';
+  } finally {
+    selection.pendingReceipt = false;
   }
 }
 
-function classifyEvent(ev, filter) {
+async function loadDiff(force = false) {
+  const selection = selected;
+  const run = currentRun();
+  if (!run || selection.pendingDiff) return;
+  const key = run.updated_at || run.status;
+  if (!force && (key === selection.diffKey || (ACTIVE_STATUSES.has(run.status) && Date.now() - selection.diffFetchedAt < 4000))) return;
+  selection.pendingDiff = true;
+  const body = $('diff-body');
+  body.textContent = '正在读取 Diff…';
+  try {
+    const data = await api(taskApi('/api/diff', selection.task, selection.startedAt));
+    if (selection !== selected) return;
+    selection.diffKey = key;
+    selection.diffFetchedAt = Date.now();
+    const diff = [data.git_status, data.git_diff_stat, data.git_diff].filter(Boolean).join('\n\n');
+    const lineClass = line => /^(diff --git |--- |\+\+\+ )/.test(line) ? 'diff-file'
+      : line.startsWith('@@') ? 'diff-hunk' : line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : '';
+    body.innerHTML = diff ? diff.split('\n').map(line => `<span class="diff-line ${lineClass(line)}">${esc(line)}</span>`).join('') : '当前工作区无文件变更。';
+  } catch {
+    if (selection === selected) body.textContent = '读取 Diff 失败。';
+  } finally {
+    selection.pendingDiff = false;
+  }
+}
+
+function showEvent(ev) {
   if (filter === 'heartbeat') return ev.kind === 'heartbeat';
-  if (ev.kind === 'heartbeat') return false; // Hide noisy heartbeats from default timeline
-  if (filter === 'all') return true;
+  if (ev.kind === 'heartbeat') return false;
   if (filter === 'tools') return ev.kind === 'tool_use' || (ev.kind === 'tool_result' && ev.level === 'error');
   if (filter === 'subagents') return Boolean(ev.subagent);
   if (filter === 'messages') return ev.kind === 'text' || ev.kind === 'result';
-  if (filter === 'errors') return ev.level === 'warn' || ev.level === 'error' || ev.kind === 'stalled' || ev.kind === 'timeout' || ev.kind === 'retry';
+  if (filter === 'errors') return ['warn', 'error'].includes(ev.level) || ['stalled', 'timeout', 'retry', 'thrashing'].includes(ev.kind);
   return true;
 }
 
-function updateCounts() {
-  const keys = ['all', 'tools', 'subagents', 'messages', 'errors', 'heartbeat'];
-  for (const k of keys) {
-    const el = document.getElementById('cnt-' + k);
-    if (el) el.textContent = appState.events.filter(e => classifyEvent(e, k)).length;
-  }
-}
-
-function toggleDetail(id) {
-  if (appState.openIds.has(id)) appState.openIds.delete(id);
-  else appState.openIds.add(id);
-  document.getElementById('ev-' + id)?.classList.toggle('open');
-}
-
 function renderTimeline() {
-  updateCounts();
-  const tl = document.getElementById('timeline');
-  const cur = appState.runs.find(r => r.task === appState.selectedTask);
-  const cwd = cur?.cwd || '';
-  const filtered = appState.events.filter(e => classifyEvent(e, appState.filter));
-  if (!filtered.length) {
-    tl.innerHTML = '<div class="empty">当前筛选下暂无事件（心跳默认折叠，可在上方“心跳”标签查看）。</div>';
-    return;
-  }
-  tl.innerHTML = filtered.map((ev, idx) => {
-    const id = ev.seq ?? idx;
-    const open = appState.openIds.has(id) ? 'open' : '';
-    const lvlCls = ev.level === 'error' ? 'ev-err' : (ev.level === 'warn' ? 'ev-warn' : '');
-    const subBadge = ev.subagent ? `<span class="ev-sub">子代理</span>` : '';
-    const hasDetail = ev.detail && String(ev.detail).trim().length > 0;
-    const toggle = hasDetail ? `<span class="ev-toggle" onclick="toggleDetail(${id})">详情</span>` : '';
-    return `<div class="ev ${lvlCls} ${open}" id="ev-${id}">
-      <div class="ev-head">
-        <span class="ev-ts">${esc(ev.offset || '+00:00')}</span>
-        <span class="ev-tag">${esc(kindLabel(ev))}</span>
-        ${subBadge}
-        <span class="ev-summary">${esc(shortSummary(ev.summary || '', cwd))}</span>
-        ${toggle}
-      </div>
-      ${hasDetail ? `<div class="ev-detail">${esc(ev.detail)}</div>` : ''}
-    </div>`;
-  }).join('');
-
-  if (document.getElementById('autoscroll').checked) {
-    const content = document.getElementById('content');
-    content.scrollTop = content.scrollHeight;
-  }
+  const timeline = $('timeline');
+  const cwd = currentRun()?.cwd;
+  const events = (selected?.events || []).filter(showEvent);
+  const expanded = new Set([...timeline.querySelectorAll('details[open]')].map(el => el.dataset.seq));
+  const oldScroll = timeline.scrollTop;
+  timeline.innerHTML = events.map(ev => {
+    const tone = ev.level === 'error' ? 'rose' : ev.level === 'warn' ? 'amber' : 'muted';
+    const label = `<time>${esc(ev.offset || '+00:00')}</time> ${badge(ev.kind, tone)} ${ev.subagent ? badge('子代理', 'purple') : ''} ${esc(relativeText(ev.summary, cwd))}`;
+    const seq = esc(ev.seq);
+    return ev.detail ? `<details class="event" data-seq="${seq}"${expanded.has(String(ev.seq)) ? ' open' : ''}><summary>${label}</summary><pre class="output">${esc(ev.detail)}</pre></details>`
+      : `<div class="event">${label}</div>`;
+  }).join('') || '<p class="empty">暂无符合筛选的事件。心跳默认隐藏。</p>';
+  timeline.scrollTop = $('autoscroll').checked ? timeline.scrollHeight : oldScroll;
 }
 
-async function fetchRuns() {
-  const res = await fetch('/api/runs');
-  appState.runs = await res.json();
-  renderRuns();
-  const cur = appState.runs.find(r => r.task === appState.selectedTask);
-  if (cur) renderTopbar(cur);
-  return cur;
-}
-
-async function fetchEvents(reset = false) {
-  if (!appState.selectedTask) return;
-  const since = reset ? 0 : appState.lastSeq;
-  const res = await fetch(`/api/events?task=${encodeURIComponent(appState.selectedTask)}&since=${since}`);
-  const batch = await res.json();
-  if (reset) {
-    appState.events = batch;
-  } else if (batch.length) {
-    const existing = new Set(appState.events.map(e => e.seq));
-    for (const ev of batch) {
-      if (!existing.has(ev.seq)) appState.events.push(ev);
-    }
-  }
-  if (appState.events.length) {
-    appState.lastSeq = Math.max(...appState.events.map(e => Number(e.seq) || 0));
-  }
-  if (reset || batch.length) renderTimeline();
-}
-
-async function refreshAll(resetEvents = false) {
+async function loadEvents() {
+  const selection = selected;
+  if (!selection || selection.pendingEvents) return;
+  selection.pendingEvents = true;
   try {
-    const cur = await fetchRuns();
-    await fetchEvents(resetEvents);
-    const delay = cur && ACTIVE_STATUSES.has(cur.status) ? 800 : 3000;
-    clearTimeout(appState.pollTimer);
-    appState.pollTimer = setTimeout(() => refreshAll(false), delay);
+    const batch = await api(`${taskApi('/api/events', selection.task, selection.startedAt)}&since=${selection.lastSeq}`);
+    if (selection !== selected) return;
+    for (const event of batch) {
+      selection.events.push(event);
+      selection.lastSeq = Math.max(selection.lastSeq, Number(event.seq) || 0);
+    }
+    $('events-error').textContent = '';
+    if (batch.some(showEvent)) renderTimeline();
   } catch {
-    clearTimeout(appState.pollTimer);
-    appState.pollTimer = setTimeout(() => refreshAll(false), 3000);
+    if (selection === selected) $('events-error').textContent = '读取事件失败，将重试。';
+  } finally {
+    selection.pendingEvents = false;
   }
 }
 
-document.getElementById('filter-pills').addEventListener('click', e => {
-  const btn = e.target.closest('.pill');
+function loadActiveTab() {
+  if (tab === 'diff') return loadDiff();
+  if (tab === 'events') return loadEvents();
+}
+
+function setTab(name) {
+  tab = name;
+  for (const btn of $('tabs').querySelectorAll('button')) {
+    const active = btn.dataset.tab === name;
+    btn.setAttribute('aria-selected', active);
+    btn.tabIndex = active ? 0 : -1;
+    $(btn.getAttribute('aria-controls')).hidden = !active;
+  }
+  if (tab === 'events') renderTimeline();
+  loadActiveTab();
+}
+
+async function refreshRuns() {
+  let delay = 3000;
+  try {
+    runs = await api('/api/runs');
+    const run = currentRun() || runs[0];
+    selectRun(run);
+    renderRuns();
+    renderSelected(run);
+    $('poll-error').textContent = '';
+    if (run) {
+      if (ACTIVE_STATUSES.has(run.status)) delay = 800;
+      void loadReceipt(run);
+      void loadActiveTab();
+    }
+  } catch {
+    $('poll-error').textContent = '无法读取任务列表，将重试。';
+  }
+  setTimeout(refreshRuns, delay);
+}
+
+$('view-start').addEventListener('click', () => changeView(true));
+$('view-stop').addEventListener('click', () => changeView(false));
+$('copy-resume').addEventListener('click', copyResume);
+$('btn-stop').addEventListener('click', stopSelected);
+$('refresh-diff').addEventListener('click', () => loadDiff(true));
+$('runs-list').addEventListener('click', event => {
+  const btn = event.target.closest('[data-task]');
   if (!btn) return;
-  document.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
-  btn.classList.add('active');
-  appState.filter = btn.dataset.filter;
+  const run = runs.find(item => item.task === btn.dataset.task);
+  if (!run) return;
+  selectRun(run);
+  renderRuns();
+  loadReceipt(run);
+  loadActiveTab();
+});
+$('tabs').addEventListener('click', event => {
+  const btn = event.target.closest('[data-tab]');
+  if (btn) setTab(btn.dataset.tab);
+});
+$('tabs').addEventListener('keydown', event => {
+  const tabs = [...$('tabs').querySelectorAll('button')];
+  const index = tabs.indexOf(event.target);
+  if (index < 0 || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+    : (index + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length;
+  setTab(tabs[next].dataset.tab);
+  tabs[next].focus();
+});
+$('event-filters').addEventListener('click', event => {
+  const btn = event.target.closest('[data-filter]');
+  if (!btn) return;
+  filter = btn.dataset.filter;
+  for (const pill of $('event-filters').querySelectorAll('button')) pill.setAttribute('aria-pressed', pill === btn);
   renderTimeline();
 });
 
-refreshAll(true);
+refreshRuns();
+refreshView();
 </script>
 </body>
 </html>

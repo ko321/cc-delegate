@@ -1,20 +1,25 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, appendFileSync, writeFileSync, renameSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Response, SidecarApp } from 'sidecar_sdk';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DASHBOARD_HTML = path.resolve(__dirname, '..', '..', 'skills', 'cc-delegate', 'assets', 'dashboard.html');
+const SKILL_ROOT = fileURLToPath(new URL('../../skills/cc-delegate/', import.meta.url));
+const DASHBOARD_HTML = path.join(SKILL_ROOT, 'assets', 'dashboard.html');
+const RUNNER = path.join(SKILL_ROOT, 'scripts', 'claude-agent');
 const RUNS_ROOT = path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'cc-delegate', 'runs');
 const DIFF_LIMIT = 65536;
+const VIEW_PORT = 47892;
 const ACTIVE_STATUSES = new Set(['running', 'waiting_model', 'tool_running', 'retrying']);
+const RECEIPT_FIELDS = ['gate_verdict', 'flags', 'verify_results', 'auto_fix_used', 'diff_lines', 'review_summary', 'review_recommended'];
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, no-cache, must-revalidate' };
+const execFileAsync = promisify(execFile);
 
 export function sanitizeTaskName(name) {
   const cleaned = String(name || '').trim().replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-  return cleaned || '';
+  return cleaned === '.' || cleaned === '..' ? '' : cleaned;
 }
 
 function isPidAlive(pid) {
@@ -35,13 +40,6 @@ function readJsonSafe(filePath, fallback = null) {
   }
 }
 
-function atomicWriteJson(filePath, obj) {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf-8');
-  renameSync(tmp, filePath);
-}
-
 export function listRuns(runsRoot = RUNS_ROOT) {
   if (!existsSync(runsRoot)) return [];
   const runs = [];
@@ -54,10 +52,87 @@ export function listRuns(runsRoot = RUNS_ROOT) {
       const alive = isPidAlive(data.runner_pid) || isPidAlive(data.pid);
       if (!alive) data.status = 'unknown';
     }
+    const receipt = getReceipt(name, runsRoot);
+    for (const field of RECEIPT_FIELDS) {
+      // The runner mirrors full evidence in state; the receipt is byte-capped.
+      if (receipt && Object.hasOwn(receipt, field) && !Object.hasOwn(data, field)) data[field] = receipt[field];
+    }
     runs.push(data);
   }
   runs.sort((a, b) => (b.updated_at || b.started_at || 0) - (a.updated_at || a.started_at || 0));
   return runs;
+}
+
+export function getReceipt(taskRaw, runsRoot = RUNS_ROOT) {
+  const task = sanitizeTaskName(taskRaw);
+  const receipt = task && readJsonSafe(path.join(runsRoot, task, 'receipt.json'));
+  return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
+}
+
+async function viewCommand(command, port) {
+  if (typeof port === 'string' && /^[0-9]{1,5}$/.test(port)) port = Number(port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new RangeError('Expected a port between 1 and 65535');
+  }
+  // Let the runner own the proxy-free health check, PID validation and locking.
+  const options = { encoding: 'utf-8', timeout: 15000, maxBuffer: 16384 };
+  try {
+    const { stdout } = await execFileAsync(RUNNER, [command, '--port', String(port)], options);
+    return JSON.parse(stdout);
+  } catch (err) {
+    // The runner also returns structured JSON on a handled (exit 1) failure.
+    if (err.code === 1 && err.stdout) {
+      try {
+        const result = JSON.parse(err.stdout);
+        if (result?.ok === false) return result;
+      } catch {
+        // Do not expose raw process output or spawn errors to the UI.
+      }
+    }
+    return { ok: false, error: `claude-view: ${command} failed; check claude-agent and claude_view.log` };
+  }
+}
+
+export function getViewStatus(port = VIEW_PORT) {
+  return viewCommand('view-status', port);
+}
+
+export function startView(port = VIEW_PORT) {
+  return viewCommand('view-start', port);
+}
+
+export function stopView(port = VIEW_PORT) {
+  return viewCommand('view-stop', port);
+}
+
+function jsonResponse(status, data) {
+  return new Response(JSON.stringify(data), { status, contentType: 'application/json', headers: NO_STORE_HEADERS });
+}
+
+async function viewRoute(action, data) {
+  try {
+    const result = await action(data?.port);
+    return result.ok === false ? jsonResponse(500, result) : result;
+  } catch (err) {
+    return jsonResponse(400, { error: err.message });
+  }
+}
+
+function runDetail(data, read, missingMessage) {
+  const task = sanitizeTaskName(data?.task);
+  if (!task) return jsonResponse(400, { error: 'Missing or invalid task' });
+  const startedAt = data?.started_at;
+  const stateFile = path.join(RUNS_ROOT, task, 'state.json');
+  function matchesRun() {
+    if (startedAt === undefined) return true;
+    const state = readJsonSafe(stateFile);
+    return Boolean(state && !state.reserved && state.started_at === Number(startedAt));
+  }
+  const conflict = () => jsonResponse(409, { error: 'Task changed or is still starting' });
+  if (!matchesRun()) return conflict();
+  const result = read(task);
+  if (!matchesRun()) return conflict();
+  return result ?? jsonResponse(404, { error: missingMessage });
 }
 
 export function getEvents(taskRaw, since = 0, runsRoot = RUNS_ROOT) {
@@ -96,8 +171,9 @@ export function getDiff(taskRaw, runsRoot = RUNS_ROOT) {
   } else if (state.cwd && existsSync(state.cwd)) {
     try {
       gitStatus = execFileSync('git', ['status', '--short'], { cwd: state.cwd, encoding: 'utf-8', timeout: 4000 }).trim();
-      gitDiffStat = execFileSync('git', ['diff', '--stat'], { cwd: state.cwd, encoding: 'utf-8', timeout: 4000 }).trim();
-      gitDiff = execFileSync('git', ['diff'], { cwd: state.cwd, encoding: 'utf-8', timeout: 4000, maxBuffer: DIFF_LIMIT * 2 }).slice(0, DIFF_LIMIT);
+      const diffArgs = ['diff', '--no-ext-diff', '--no-textconv', '--no-color'];
+      gitDiffStat = execFileSync('git', [...diffArgs, '--stat'], { cwd: state.cwd, encoding: 'utf-8', timeout: 4000 }).trim();
+      gitDiff = execFileSync('git', diffArgs, { cwd: state.cwd, encoding: 'utf-8', timeout: 4000, maxBuffer: DIFF_LIMIT * 2 }).slice(0, DIFF_LIMIT);
     } catch {
       // Not a git repo or git unavailable
     }
@@ -105,64 +181,23 @@ export function getDiff(taskRaw, runsRoot = RUNS_ROOT) {
   return { git_status: gitStatus, git_diff_stat: gitDiffStat, git_diff: gitDiff };
 }
 
-export function stopRun(taskRaw, runsRoot = RUNS_ROOT) {
+export function stopRun(taskRaw, runsRoot = RUNS_ROOT, startedAt) {
   const task = sanitizeTaskName(taskRaw);
-  if (!task) return { error: 'Missing task' };
-  const runDir = path.join(runsRoot, task);
-  const stateFile = path.join(runDir, 'state.json');
-  const state = readJsonSafe(stateFile);
-  if (!state) return null;
-
-  const pid = Number(state.pid || 0);
-  if (pid > 0 && isPidAlive(pid)) {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch {
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch {
-        // Ignore already exited
-      }
-    }
+  if (!task) return { error: 'Missing task', http_status: 400 };
+  if (startedAt !== undefined && (!Number.isFinite(startedAt) || startedAt <= 0)) {
+    return { error: 'Expected a positive started_at timestamp', http_status: 400 };
   }
-
-  if (state.status !== 'stopped') {
-    const now = Date.now() / 1000;
-    state.status = 'stopped';
-    state.updated_at = now;
-    state.in_flight_tools = {};
-    state.exit_code = 130;
-    state.last_action = '任务已手动中止';
-    atomicWriteJson(stateFile, state);
-
-    const evFile = path.join(runDir, 'events.jsonl');
-    let nextSeq = 1;
-    if (existsSync(evFile)) {
-      const lines = readFileSync(evFile, 'utf-8').trim().split('\n').filter(Boolean);
-      if (lines.length) {
-        try {
-          nextSeq = (Number(JSON.parse(lines[lines.length - 1]).seq) || lines.length) + 1;
-        } catch {
-          nextSeq = lines.length + 1;
-        }
-      }
-    }
-    const sec = Math.max(0, Math.floor(now - (state.started_at || now)));
-    const offset = `+${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
-    const ev = {
-      seq: nextSeq,
-      ts: now,
-      offset,
-      turn: state.turns || 0,
-      kind: 'stopped',
-      level: 'warn',
-      subagent: false,
-      summary: '⏹ 任务已在侧栏手动中止',
-      detail: '',
-    };
-    appendFileSync(evFile, JSON.stringify(ev) + '\n', 'utf-8');
+  const args = ['request-stop', '--runs-root', runsRoot];
+  if (startedAt !== undefined) args.push('--started-at', String(startedAt));
+  // Request cancellation under the runner's lock. Only the runner signals its own child.
+  try {
+    const result = JSON.parse(execFileSync(RUNNER, [...args, '--', task], {
+      encoding: 'utf-8', timeout: 4000, maxBuffer: 16384,
+    }));
+    return result.http_status === 404 ? null : result;
+  } catch {
+    return { error: 'Unable to stop task', http_status: 500 };
   }
-  return { ok: true, task, status: 'stopped' };
 }
 
 if (process.env.CC_DELEGATE_SIDECAR_TEST !== '1') {
@@ -180,35 +215,22 @@ if (process.env.CC_DELEGATE_SIDECAR_TEST !== '1') {
 
   app.api('/api/runs', () => listRuns(), 'GET');
 
-  app.api('/api/events', (data) => {
-    const task = sanitizeTaskName(data?.task);
-    if (!task) {
-      return new Response(JSON.stringify({ error: 'Missing task' }), { status: 400, contentType: 'application/json' });
-    }
-    return getEvents(task, data?.since || 0);
-  }, 'GET');
+  app.api('/api/receipt', data => runDetail(data, getReceipt, 'Receipt not found'), 'GET');
+  app.api('/api/events', data => runDetail(data, task => getEvents(task, data?.since || 0)), 'GET');
+  app.api('/api/diff', data => runDetail(data, getDiff, 'Run not found'), 'GET');
 
-  app.api('/api/diff', (data) => {
-    const task = sanitizeTaskName(data?.task);
-    if (!task) {
-      return new Response(JSON.stringify({ error: 'Missing task' }), { status: 400, contentType: 'application/json' });
-    }
-    const res = getDiff(task);
-    if (!res) {
-      return new Response(JSON.stringify({ error: 'Run not found' }), { status: 404, contentType: 'application/json' });
-    }
-    return res;
-  }, 'GET');
+  app.api('/api/view/status', data => viewRoute(getViewStatus, data), 'GET');
+  app.api('/api/view/start', data => viewRoute(startView, data), 'POST');
+  app.api('/api/view/stop', data => viewRoute(stopView, data), 'POST');
 
   app.api('/api/stop', (data) => {
     const task = sanitizeTaskName(data?.task);
     if (!task) {
       return new Response(JSON.stringify({ error: 'Missing task' }), { status: 400, contentType: 'application/json' });
     }
-    const res = stopRun(task);
-    if (!res) {
-      return new Response(JSON.stringify({ error: 'Run not found' }), { status: 404, contentType: 'application/json' });
-    }
+    const res = stopRun(task, RUNS_ROOT, data?.started_at);
+    if (!res) return jsonResponse(404, { error: 'Run not found' });
+    if (res.error) return jsonResponse(res.http_status, { error: res.error });
     return res;
   }, 'POST');
 
