@@ -207,7 +207,9 @@ class Checks(unittest.TestCase):
         self.assertEqual((args.auto_fix_max, args.review_threshold), (1, 200))
         self.assertFalse(args.detach or args.quiet_stream or args.auto_review)
         self.assertIn("stubs", runner.build_prompt("hi", "code", None))
-        self.assertIn("skip redundant brainstorming", runner.build_prompt("hi", "auto", None))
+        auto_prompt = runner.build_prompt("hi", "auto", None)
+        self.assertIn("Quality is the primary objective", auto_prompt)
+        self.assertIn("skip redundant open-ended brainstorming", auto_prompt)
         prompt = runner.build_prompt("do it", "auto", "tdd", ["one", "two"], ["src/"], ["make test"])
         for part in ("AC-1", "AC-2", "one", "two", "src/", "make test", "do it", "proof", "/oh-my-claudecode:tdd"):
             self.assertIn(part, prompt)

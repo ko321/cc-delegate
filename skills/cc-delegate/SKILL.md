@@ -13,19 +13,15 @@ Antigravity owns design, task breakdown, and final acceptance. Local Claude Code
 
 ## Orchestration Discipline (4 Iron Laws)
 
-1. **Architectural Contract First.** Before delegating, read the repo's `CLAUDE.md` (if present) and existing module layout. Spell out **module boundaries, target file decomposition, size/coupling limits, and code-style constraints** inside `criteria`/`prompt` — not just functional behavior.
-   **Micro-Slice Delegation.** Split non-trivial work into independently verifiable tasks of 1-3 files each. Review the diff and confirm direction before launching the next slice; never delegate a large multi-module rewrite in one call.
-2. **Active OMC Specialist Routing.** Use these OMC v5.8.7 skills and agents instead of bare single-thread prompts when they fit:
-   - Multi-file implementation: `omc: "execute"`; independent parallel edits within a slice: `omc: "team"`
-   - Feature + unit tests: `omc: "tdd"` or `agent: "oh-my-claudecode:test-engineer"`
-   - Bug diagnosis / CI fix: `agent: "oh-my-claudecode:debugger"` or `omc: "fix-ci"`
-   - Structural cleanup: `omc: "ai-slop-cleaner"` or `agent: "oh-my-claudecode:code-simplifier"`
-   - Check acceptance evidence: `omc: "verify"`
-   - Deep read-only review (`mode: "review"`): `agent: "oh-my-claudecode:code-reviewer"` or `agent: "oh-my-claudecode:security-reviewer"`
-   - Frontend / visual craft: `agent: "oh-my-claudecode:designer"`
-   - Omit `omc`/`agent` for tiny single-file fixes. The runner automatically instructs Claude to skip redundant brainstorming/planning/nested-review rituals handled by Antigravity.
-3. **Repo Constitution (`CLAUDE.md`).** In any active project repo, keep a concise `CLAUDE.md` capturing directory boundaries, module conventions, error handling, and verify commands so every delegated agent and OMC subagent obeys the same house rules automatically.
-4. **Dual-Threshold Acceptance.** Passing tests are necessary, not sufficient. Before accepting, inspect `cc:cc_receipt` + `cc:cc_diff` for BOTH (a) functional correctness, exit codes, anti-gaming flags, and `human_interventions` precedence AND (b) structural elegance (no new monoliths, copy-paste bloat, or leaky abstractions). When code works but looks messy, dispatch one targeted `oh-my-claudecode:code-simplifier` pass with the same `verify` commands before final acceptance.
+1. **Quality-First Architectural Contract & Micro-Slicing.** Delegation exists to achieve **higher** engineering quality than either agent alone (`1 + 1 > 2`), never to sacrifice quality for lower cost. Before delegating, read the repo's `CLAUDE.md` (if present) and existing module layout, and spell out **module boundaries, target file decomposition, readability/robustness expectations, and code-style constraints** inside `criteria`/`prompt`. Split large work into independently verifiable slices of 1-3 files each, reviewing the diff and confirming direction before launching the next slice.
+2. **Full Claude Code Ecosystem Leverage (Open-Ended, Not Just OMC).** Claude Code inherits **all** installed plugins (`oh-my-claudecode`, `superpowers`, `andrej-karpathy-skills`, `mattpocock-skills`, `ralph-skills`, etc.), all local `~/.claude/skills/*`, subagents, and LSP/MCP tools. Never treat any list as closed; actively pair each slice with the highest-leverage skills/workflows:
+   - **Architecture & code craft:** `karpathy-guidelines`, `code-design-guide`, `code-structure`, `domain-modeling`, `mattpocock-skills`, `simplify` / `code-simplifier`, `omc: "ai-slop-cleaner"`.
+   - **Execution, TDD & debugging:** `omc: "execute"` / `omc: "team"` (multi-file/parallel), `omc: "tdd"` / `superpowers:test-driven-development`, `superpowers:systematic-debugging`, `omc: "fix-ci"`, `omc: "blast-radius"`, `omc: "verify"` / `superpowers:verification-before-completion`.
+   - **Review & codebase intelligence:** `code-review-graph`, `graphify`, `code-reviewer`, `code-review-skill`, `security-reviewer`.
+   - **Frontend & visual craft:** `web-design-engineer`, `cc-design`, `oh-my-claudecode:designer` (never launch headless Chrome in automated tests).
+   - **Model inheritance note:** Prefer invoking skills in prompt or via `--omc` over passing `--agent` definitions whose frontmatter hardcodes a different model (e.g. `model: opus`), so `~/.claude/settings.json` is always inherited. The runner skips only redundant open-ended brainstorming/planning/worktree rituals already settled upstream, while explicitly encouraging all quality-raising skills.
+3. **Repo Constitution (`CLAUDE.md`).** In any active project repo, keep a concise `CLAUDE.md` capturing directory boundaries, module conventions, error handling, and verify commands so every delegated agent and subagent obeys the same house rules automatically.
+4. **Dual-Threshold Acceptance.** Passing tests are necessary, not sufficient. Before accepting, inspect `cc:cc_receipt` + `cc:cc_diff` for BOTH (a) functional correctness, exit codes, anti-gaming flags, and `human_interventions` precedence AND (b) structural elegance, readability, and maintainability (no new monoliths, copy-paste bloat, or leaky abstractions). When code works but looks messy, dispatch a targeted `simplify` / `ai-slop-cleaner` pass with the same `verify` commands before final acceptance.
 
 ## Route C workflow
 

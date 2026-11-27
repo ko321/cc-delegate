@@ -1336,10 +1336,16 @@ def build_prompt(raw_prompt: str, mode: str, omc: str | None, criteria=None, sco
         parts.append(f"Use {directive} workflow for this task.")
     if mode in ("code", "auto"):
         parts.append(
-            "[Delegated Execution Mode] Upstream planning and final review are handled externally; "
-            "skip redundant brainstorming, writing-plans, using-git-worktrees, and nested requesting-code-review rituals. "
-            "Focus directly on clean, modular, readable implementation following repo conventions, "
-            "run relevant tests/checks, and report concrete file changes and test results without stalling on interactive questions. "
+            "[Delegated Execution Mode] Quality is the primary objective — never cut corners to save turns. "
+            "Actively leverage any relevant local Claude Code skills, plugins, subagents, and tools "
+            "(such as test-driven-development, systematic-debugging, verification-before-completion, "
+            "karpathy-guidelines, code-design-guide, code-structure, simplify/ai-slop-cleaner, "
+            "web-design-engineer, OMC workflows/agents, and LSP/MCP) whenever they raise architectural clarity, "
+            "readability, edge-case rigor, or verification quality. "
+            "Upstream already settled requirements and task slicing, so skip redundant open-ended brainstorming, "
+            "writing-plans, and using-git-worktrees unless requested. "
+            "Follow repo conventions, run relevant tests/checks, and report concrete file changes and test results "
+            "without stalling on interactive questions. "
             "Do NOT skip, delete, comment out, or weaken existing tests, and do NOT leave stubs or TODO placeholders."
         )
     elif mode == "review":
