@@ -813,7 +813,8 @@ class Checks(unittest.TestCase):
                 html = body.decode("utf-8")
                 for marker in ("/preload.js", "对话流", "验收门禁", "claude --resume", "/api/transcript",
                                "/api/intervene", "receipt.json", "x-sidecar-token", "已人工介入",
-                               "继续追问 (--resume)", "打断并纠正", "你的插话纠正", "Antigravity 派发指令"):
+                               "继续追问 (--resume)", "打断并纠正", "你的插话纠正", "Antigravity 派发指令",
+                               'id="task-switcher"', 'id="jump-latest"', 'class="main-scroll"', "autoFollow"):
                     with self.subTest(marker=marker):
                         self.assertIn(marker, html)
                 for retired in ("claude-view", "/api/view/"):

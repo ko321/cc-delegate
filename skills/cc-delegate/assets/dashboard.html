@@ -23,9 +23,10 @@
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
+  html, body { height: 100%; overflow: hidden; margin: 0; padding: 0; }
   html { scrollbar-color: var(--border) var(--bg); }
   body {
-    margin: 0; color: var(--text); background: var(--bg); padding-bottom: 150px;
+    display: flex; flex-direction: column; color: var(--text); background: var(--bg);
     font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
   }
   h1, h2, h3, h4, p, pre, dl, dd { margin: 0; }
@@ -47,14 +48,24 @@
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .spread { justify-content: space-between; }
   .topbar {
-    position: sticky; top: 0; z-index: 2; padding: 10px 16px;
+    flex: 0 0 auto; padding: 10px 16px;
     background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  #task-switcher {
+    display: none; min-width: 0; max-width: 100%; padding: 6px 8px; font: inherit;
+    color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 6px;
   }
   .notice { color: var(--amber); font-size: 12px; overflow-wrap: anywhere; }
   .run-actions button { font-size: 12px; }
 
-  .layout { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); min-height: calc(100vh - 56px); }
-  .sidebar { padding: 12px; background: var(--panel); border-right: 1px solid var(--border); min-width: 0; }
+  .layout {
+    flex: 1; min-height: 0; display: grid; overflow: hidden;
+    grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+  }
+  .sidebar {
+    height: 100%; min-height: 0; min-width: 0; overflow-y: auto; padding: 12px;
+    background: var(--panel); border-right: 1px solid var(--border);
+  }
   .sidebar h2 { font-size: 13px; }
   #run-count { font-size: 12px; }
   .runs-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
@@ -69,7 +80,12 @@
   .tone-purple { color: var(--purple); background: rgb(167 139 250 / 10%); }
   .tone-muted { color: var(--muted); background: var(--raised); }
 
-  main { width: 100%; max-width: 1120px; min-width: 0; padding: 16px; }
+  main {
+    position: relative; height: 100%; min-height: 0; min-width: 0; display: flex;
+    flex-direction: column; overflow: hidden; padding: 0; max-width: none;
+  }
+  .main-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 16px; }
+  .main-content, .intervene-main { max-width: 1120px; }
   #sel-title, #sel-cwd { overflow-wrap: anywhere; }
   #sel-cwd { color: var(--muted); font-size: 12px; margin: 3px 0 8px; }
   .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
@@ -178,15 +194,16 @@
   .truncated-note { font-size: 12px; color: var(--amber); }
 
   .intervene-bar {
-    position: fixed; left: 0; right: 0; bottom: 0; z-index: 3;
+    position: relative; flex: 0 0 auto;
     background: var(--panel); border-top: 1px solid var(--border); padding: 10px 16px 8px;
   }
-  .intervene-grid { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 0; }
-  .intervene-main { max-width: 1120px; min-width: 0; padding: 0 0 0 0; }
-  @media (min-width: 681px) { .intervene-main { padding-left: 0; } }
+  .jump-latest {
+    position: absolute; right: 16px; bottom: calc(100% + 8px); z-index: 1;
+    color: var(--blue); border-color: var(--blue);
+  }
   .intervene-row { display: flex; gap: 8px; align-items: stretch; }
   #intervene-input {
-    flex: 1; resize: vertical; min-height: 42px; max-height: 130px; padding: 8px 10px;
+    flex: 1; min-width: 0; resize: vertical; min-height: 42px; max-height: 130px; padding: 8px 10px;
     color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font: inherit;
   }
   #intervene-input:focus-visible { outline: 2px solid var(--blue); outline-offset: 0; border-color: var(--blue); }
@@ -196,13 +213,10 @@
   #intervene-feedback { font-size: 11px; margin-top: 2px; min-height: 1em; }
 
   @media (max-width: 680px) {
-    body { padding-bottom: 190px; }
-    .layout { display: block; }
-    .sidebar { border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 10px; }
-    .runs-list { flex-direction: row; overflow-x: auto; padding: 4px; margin: 2px -4px -4px; }
-    .run-card { flex: 0 0 165px; }
-    .topbar, main { padding: 10px; }
-    .intervene-grid { display: block; }
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .sidebar { display: none; }
+    #task-switcher { display: block; flex: 1 1 160px; }
+    .topbar { padding: 10px; }
   }
 </style>
 </head>
@@ -210,6 +224,7 @@
 <header class="topbar row spread">
   <h1>Claude 监控 · CC Delegate</h1>
   <span class="muted" style="font-size:12px">单会话原生对话流 · 上下文同步插话</span>
+  <select id="task-switcher" aria-label="切换会话" disabled><option value="">暂无运行记录</option></select>
 </header>
 <div class="layout">
   <aside class="sidebar">
@@ -217,72 +232,72 @@
     <div class="runs-list" id="runs-list"><p class="empty">暂无运行记录</p></div>
   </aside>
   <main>
-    <p class="notice" id="poll-error" role="status"></p>
-    <p class="empty" id="no-run">选择任务查看对话流、验收门禁与执行进度。</p>
-    <div id="selected-run" hidden>
-      <header>
-        <h2 id="sel-title" class="mono"></h2>
-        <p id="sel-cwd" class="mono"></p>
-        <div class="row spread">
-          <div class="row" id="sel-badges"></div>
-          <div class="row run-actions">
-            <button type="button" id="copy-resume" disabled>复制 claude --resume</button>
-            <button type="button" id="btn-stop" class="danger" hidden>停止任务</button>
+    <div class="main-scroll" id="main-scroll">
+      <p class="notice" id="poll-error" role="status"></p>
+      <p class="empty" id="no-run">选择任务查看对话流、验收门禁与执行进度。</p>
+      <div class="main-content" id="selected-run" hidden>
+        <header>
+          <h2 id="sel-title" class="mono"></h2>
+          <p id="sel-cwd" class="mono"></p>
+          <div class="row spread">
+            <div class="row" id="sel-badges"></div>
+            <div class="row run-actions">
+              <button type="button" id="copy-resume" disabled>复制 claude --resume</button>
+              <button type="button" id="btn-stop" class="danger" hidden>停止任务</button>
+            </div>
           </div>
-        </div>
-        <p id="run-feedback" class="notice" role="status"></p>
-      </header>
-      <section class="gate-strip" aria-label="验收门禁摘要">
-        <span class="strip-label">验收门禁</span>
-        <span id="strip-pills" class="row"></span>
-        <p id="strip-action"></p>
-      </section>
-      <nav class="tabs row" id="tabs" role="tablist" aria-label="任务证据">
-        <button type="button" class="tab" role="tab" id="tab-flow" aria-controls="pane-flow" aria-selected="true" data-tab="flow">对话流</button>
-        <button type="button" class="tab" role="tab" id="tab-diff" aria-controls="pane-diff" aria-selected="false" data-tab="diff" tabindex="-1">行内总 Diff</button>
-        <button type="button" class="tab" role="tab" id="tab-gate" aria-controls="pane-gate" aria-selected="false" data-tab="gate" tabindex="-1">门禁详情</button>
-        <button type="button" class="tab" role="tab" id="tab-events" aria-controls="pane-events" aria-selected="false" data-tab="events" tabindex="-1">精简事件</button>
-      </nav>
-      <section class="tab-panel" id="pane-flow" role="tabpanel" aria-labelledby="tab-flow" tabindex="0">
-        <p class="notice" id="flow-error" role="status"></p>
-        <div id="flow"></div>
-      </section>
-      <section class="tab-panel box" id="pane-diff" role="tabpanel" aria-labelledby="tab-diff" tabindex="0" hidden>
-        <div class="row spread"><h3>工作区改动</h3><button type="button" id="refresh-diff">刷新 Diff</button></div>
-        <pre class="output" id="diff-body"></pre>
-      </section>
-      <section class="tab-panel box" id="pane-gate" role="tabpanel" aria-labelledby="tab-gate" tabindex="0" hidden></section>
-      <section class="tab-panel" id="pane-events" role="tabpanel" aria-labelledby="tab-events" tabindex="0" hidden>
-        <div class="row spread">
-          <div class="row" id="event-filters" aria-label="事件筛选">
-            <button type="button" class="pill" data-filter="all" aria-pressed="true">全部</button>
-            <button type="button" class="pill" data-filter="tools" aria-pressed="false">改动/命令</button>
-            <button type="button" class="pill" data-filter="subagents" aria-pressed="false">子代理</button>
-            <button type="button" class="pill" data-filter="messages" aria-pressed="false">对话结论</button>
-            <button type="button" class="pill" data-filter="errors" aria-pressed="false">异常/卡死</button>
-            <button type="button" class="pill" data-filter="heartbeat" aria-pressed="false">心跳</button>
+          <p id="run-feedback" class="notice" role="status"></p>
+        </header>
+        <section class="gate-strip" aria-label="验收门禁摘要">
+          <span class="strip-label">验收门禁</span>
+          <span id="strip-pills" class="row"></span>
+          <p id="strip-action"></p>
+        </section>
+        <nav class="tabs row" id="tabs" role="tablist" aria-label="任务证据">
+          <button type="button" class="tab" role="tab" id="tab-flow" aria-controls="pane-flow" aria-selected="true" data-tab="flow">对话流</button>
+          <button type="button" class="tab" role="tab" id="tab-diff" aria-controls="pane-diff" aria-selected="false" data-tab="diff" tabindex="-1">行内总 Diff</button>
+          <button type="button" class="tab" role="tab" id="tab-gate" aria-controls="pane-gate" aria-selected="false" data-tab="gate" tabindex="-1">门禁详情</button>
+          <button type="button" class="tab" role="tab" id="tab-events" aria-controls="pane-events" aria-selected="false" data-tab="events" tabindex="-1">精简事件</button>
+        </nav>
+        <section class="tab-panel" id="pane-flow" role="tabpanel" aria-labelledby="tab-flow" tabindex="0">
+          <p class="notice" id="flow-error" role="status"></p>
+          <div id="flow"></div>
+        </section>
+        <section class="tab-panel box" id="pane-diff" role="tabpanel" aria-labelledby="tab-diff" tabindex="0" hidden>
+          <div class="row spread"><h3>工作区改动</h3><button type="button" id="refresh-diff">刷新 Diff</button></div>
+          <pre class="output" id="diff-body"></pre>
+        </section>
+        <section class="tab-panel box" id="pane-gate" role="tabpanel" aria-labelledby="tab-gate" tabindex="0" hidden></section>
+        <section class="tab-panel" id="pane-events" role="tabpanel" aria-labelledby="tab-events" tabindex="0" hidden>
+          <div class="row spread">
+            <div class="row" id="event-filters" aria-label="事件筛选">
+              <button type="button" class="pill" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="pill" data-filter="tools" aria-pressed="false">改动/命令</button>
+              <button type="button" class="pill" data-filter="subagents" aria-pressed="false">子代理</button>
+              <button type="button" class="pill" data-filter="messages" aria-pressed="false">对话结论</button>
+              <button type="button" class="pill" data-filter="errors" aria-pressed="false">异常/卡死</button>
+              <button type="button" class="pill" data-filter="heartbeat" aria-pressed="false">心跳</button>
+            </div>
+            <label><input type="checkbox" id="autoscroll" checked> 自动滚底</label>
           </div>
-          <label><input type="checkbox" id="autoscroll" checked> 自动滚底</label>
-        </div>
-        <p class="notice" id="events-error" role="status"></p>
-        <div id="timeline"></div>
-      </section>
+          <p class="notice" id="events-error" role="status"></p>
+          <div id="timeline"></div>
+        </section>
+      </div>
     </div>
+    <footer class="intervene-bar">
+      <button type="button" id="jump-latest" class="jump-latest" hidden>↓ 跳到最新</button>
+      <div class="intervene-main">
+        <div class="intervene-row">
+          <textarea id="intervene-input" rows="2" placeholder="给 Claude 补充指令或纠正方向…" aria-label="插话内容"></textarea>
+          <button type="button" id="intervene-send" disabled>继续追问 (--resume)</button>
+        </div>
+        <p id="intervene-feedback" class="notice" role="status"></p>
+        <p class="intervene-caption">插话会自动写入 receipt.json（human_interventions），Antigravity 验收不会丢失上下文。</p>
+      </div>
+    </footer>
   </main>
 </div>
-<footer class="intervene-bar">
-  <div class="intervene-grid">
-    <div aria-hidden="true"></div>
-    <div class="intervene-main">
-      <div class="intervene-row">
-        <textarea id="intervene-input" rows="2" placeholder="给 Claude 补充指令或纠正方向…" aria-label="插话内容"></textarea>
-        <button type="button" id="intervene-send" disabled>继续追问 (--resume)</button>
-      </div>
-      <p id="intervene-feedback" class="notice" role="status"></p>
-      <p class="intervene-caption">插话会自动写入 receipt.json（human_interventions），Antigravity 验收不会丢失上下文。</p>
-    </div>
-  </div>
-</footer>
 <script>
 const SIDECAR_TOKEN = new URLSearchParams(location.search).get('token') || '';
 const ACTIVE_STATUSES = new Set(['running', 'waiting_model', 'tool_running', 'retrying']);
@@ -295,6 +310,9 @@ const STATUSES = new Map(Object.entries({
 const VERDICTS = new Map([['pass', 'green'], ['warn', 'amber'], ['fail', 'rose'], ['escalate', 'rose'], ['running', 'blue']]);
 const FLAG_TONES = new Map([['critical', 'rose'], ['hard', 'purple'], ['warn', 'amber']]);
 const $ = id => document.getElementById(id);
+const scroller = $('main-scroll');
+const jumpLatest = $('jump-latest');
+const taskSwitcher = $('task-switcher');
 let runs = [];
 let selected = null;
 let tab = 'flow';
@@ -360,7 +378,8 @@ function currentRun() {
 function selectRun(run) {
   if (run?.task === selected?.task && run?.started_at === selected?.startedAt) return;
   selected = run ? { task: run.task, startedAt: run.started_at, events: [], lastSeq: 0,
-    transcriptText: '', flowMarkup: '', agentCache: new Map() } : null;
+    transcriptText: '', flowMarkup: '', agentCache: new Map(),
+    autoFollow: ACTIVE_STATUSES.has(run.status), hasUnseen: false } : null;
   $('run-feedback').textContent = '';
   $('events-error').textContent = '';
   $('flow-error').textContent = '';
@@ -368,7 +387,18 @@ function selectRun(run) {
   $('flow').innerHTML = '';
   renderTimeline();
   renderSelected(run);
+  scroller.scrollTop = 0;
+  updateJumpLatest();
   if (run) void loadTranscript();
+}
+
+function switchTask(task) {
+  const run = runs.find(item => item.task === task);
+  if (!run) return;
+  selectRun(run);
+  renderRuns();
+  loadReceipt(run);
+  loadActiveTab();
 }
 
 function renderRuns() {
@@ -379,9 +409,18 @@ function renderRuns() {
   if (markup !== renderRuns.markup) {
     const focusedTask = document.activeElement?.dataset.task;
     $('runs-list').innerHTML = markup;
-    if (focusedTask) [...$('runs-list').querySelectorAll('button')].find(btn => btn.dataset.task === focusedTask)?.focus();
+    if (focusedTask) [...$('runs-list').querySelectorAll('button')].find(btn => btn.dataset.task === focusedTask)?.focus({ preventScroll: true });
     renderRuns.markup = markup;
   }
+  const options = runs.map(run => `<option value="${esc(run.task)}">${esc(run.task)}</option>`).join('')
+    || '<option value="">暂无运行记录</option>';
+  if (options !== renderRuns.options) {
+    taskSwitcher.innerHTML = options;
+    renderRuns.options = options;
+  }
+  taskSwitcher.disabled = runs.length === 0;
+  const task = selected?.task || '';
+  if (taskSwitcher.value !== task) taskSwitcher.value = task;
 }
 
 function resumeCommand(run) {
@@ -719,6 +758,31 @@ function restoreOpenKeys(container, keys) {
   }
 }
 
+function isNearBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+}
+
+function updateJumpLatest() {
+  const show = tab === 'flow' && selected?.flowMarkup && !selected.autoFollow &&
+    (selected.hasUnseen || scroller.scrollHeight > scroller.clientHeight + 160);
+  jumpLatest.hidden = !show;
+  if (show) jumpLatest.textContent = selected.hasUnseen ? '↓ 有新输出，跳到最新' : '↓ 跳到底部';
+}
+
+function onMainScroll(event) {
+  if (tab !== 'flow' || !selected?.flowMarkup) return;
+  const nearBottom = isNearBottom(scroller);
+  // Downward animation frames belong to the jump, not a user leaving the tail.
+  if (event.type === 'scroll' && !nearBottom && selected.jumpTop != null && scroller.scrollTop > selected.jumpTop) {
+    selected.jumpTop = scroller.scrollTop;
+    return;
+  }
+  selected.jumpTop = null;
+  selected.autoFollow = nearBottom;
+  if (nearBottom) selected.hasUnseen = false;
+  updateJumpLatest();
+}
+
 function renderTranscript(data) {
   const flow = $('flow');
   if (!data || data.ok === false) {
@@ -737,13 +801,22 @@ function renderTranscript(data) {
   }
   const truncation = data.truncated ? '<p class="truncated-note">⚠ 会话过长，仅显示最近的片段。</p>' : '';
   const markup = truncation + inner;
-  if (markup === selected?.flowMarkup) return;
-  if (selected) selected.flowMarkup = markup;
+  if (!selected || markup === selected.flowMarkup) return;
+  // An empty pane is near the bottom geometrically, but completed runs open at the top.
+  const hadTranscript = Boolean(selected.flowMarkup);
+  const shouldFollow = selected.autoFollow || (hadTranscript && isNearBottom(scroller));
+  const prevTop = scroller.scrollTop;
+  selected.flowMarkup = markup;
   flow.innerHTML = markup;
   restoreOpenKeys(flow, openKeys);
   // A re-render swaps the DOM, so toggle events never re-fire for details that
   // were already open; the cache makes this reload cheap.
   for (const details of flow.querySelectorAll('details.subagent[open][data-agent-id]')) loadSubagent(details);
+  if (tab !== 'flow') return;
+  scroller.scrollTop = shouldFollow ? scroller.scrollHeight : prevTop;
+  selected.autoFollow = shouldFollow;
+  selected.hasUnseen = !shouldFollow && hadTranscript;
+  updateJumpLatest();
 }
 
 async function loadTranscript() {
@@ -934,6 +1007,8 @@ function loadActiveTab() {
 }
 
 function setTab(name) {
+  const changing = tab !== name;
+  if (changing && tab === 'flow' && selected) selected.flowScrollTop = scroller.scrollTop;
   tab = name;
   for (const btn of $('tabs').querySelectorAll('button')) {
     const active = btn.dataset.tab === name;
@@ -941,6 +1016,10 @@ function setTab(name) {
     btn.tabIndex = active ? 0 : -1;
     $(btn.getAttribute('aria-controls')).hidden = !active;
   }
+  if (changing && tab === 'flow') {
+    scroller.scrollTop = selected?.autoFollow ? scroller.scrollHeight : (selected?.flowScrollTop ?? 0);
+  }
+  updateJumpLatest();
   if (tab === 'events') renderTimeline();
   loadActiveTab();
 }
@@ -974,13 +1053,18 @@ $('intervene-input').addEventListener('keydown', event => {
 });
 $('runs-list').addEventListener('click', event => {
   const btn = event.target.closest('[data-task]');
-  if (!btn) return;
-  const run = runs.find(item => item.task === btn.dataset.task);
-  if (!run) return;
-  selectRun(run);
-  renderRuns();
-  loadReceipt(run);
-  loadActiveTab();
+  if (btn) switchTask(btn.dataset.task);
+});
+taskSwitcher.addEventListener('change', () => switchTask(taskSwitcher.value));
+scroller.addEventListener('scroll', onMainScroll, { passive: true });
+scroller.addEventListener('scrollend', onMainScroll);
+jumpLatest.addEventListener('click', () => {
+  if (!selected) return;
+  selected.autoFollow = true;
+  selected.hasUnseen = false;
+  selected.jumpTop = scroller.scrollTop;
+  scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+  updateJumpLatest();
 });
 $('tabs').addEventListener('click', event => {
   const btn = event.target.closest('[data-tab]');
