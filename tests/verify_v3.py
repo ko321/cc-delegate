@@ -1083,17 +1083,25 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
     def test_v3_metadata_and_skill_contract(self):
         plugin = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["version"], "3.1.0")
-        _, frontmatter, body = (ROOT / "skills/cc-delegate/SKILL.md").read_text(encoding="utf-8").split("---\n", 2)
+        skill_text = (ROOT / "skills/cc-delegate/SKILL.md").read_text(encoding="utf-8")
+        _, frontmatter, body = skill_text.split("---\n", 2)
         self.assertIn('  version: "3.1.0"', frontmatter)
         self.assertIn("compatibility:", frontmatter)
+        self.assertNotIn("<", skill_text)
+        self.assertNotIn(">", skill_text)
+        self.assertLessEqual(len(skill_text.splitlines()), 100)
         for required in ("cc_start", "cc_receipt", "cc_diff", "--model", "--effort", "## Examples", "## Troubleshooting",
-                         "claude-agent steer", "human_interventions"):
+                         "claude-agent steer", "human_interventions", "references/orchestration-guide.md"):
             self.assertIn(required, body)
         self.assertNotIn("claude-view", body)
+        ref_doc = (ROOT / "skills/cc-delegate/references/orchestration-guide.md").read_text(encoding="utf-8")
+        self.assertIn("Context Packet", ref_doc)
+        self.assertIn("CLAUDE.md", ref_doc)
         hook_source = HOOK.read_text(encoding="utf-8")
         self.assertIn("v3.1.0", hook_source)
         rules = (ROOT / "rules/AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("human_interventions", rules)
+        self.assertLessEqual(len(rules.splitlines()), 12)
 
     def test_watchdog_idle_liveness_ignores_persistent_child_processes(self):
         # Persistent MCP/LSP children must not prove liveness while waiting on the LLM.
