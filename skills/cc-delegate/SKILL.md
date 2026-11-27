@@ -21,7 +21,12 @@ Antigravity owns design, task breakdown, and final acceptance. Local Claude Code
    - **Frontend & visual craft:** `web-design-engineer`, `cc-design`, `oh-my-claudecode:designer` (never launch headless Chrome in automated tests).
    - **Model inheritance note:** Prefer invoking skills in prompt or via `--omc` over passing `--agent` definitions whose frontmatter hardcodes a different model (e.g. `model: opus`), so `~/.claude/settings.json` is always inherited. The runner skips only redundant open-ended brainstorming/planning/worktree rituals already settled upstream, while explicitly encouraging all quality-raising skills.
 3. **Repo Constitution (`CLAUDE.md`).** In any active project repo, keep a concise `CLAUDE.md` capturing directory boundaries, module conventions, error handling, and verify commands so every delegated agent and subagent obeys the same house rules automatically.
-4. **Dual-Threshold Acceptance.** Passing tests are necessary, not sufficient. Before accepting, inspect `cc:cc_receipt` + `cc:cc_diff` for BOTH (a) functional correctness, exit codes, anti-gaming flags, and `human_interventions` precedence AND (b) structural elegance, readability, and maintainability (no new monoliths, copy-paste bloat, or leaky abstractions). When code works but looks messy, dispatch a targeted `simplify` / `ai-slop-cleaner` pass with the same `verify` commands before final acceptance.
+4. **Dual-Threshold Acceptance (4-Tier Quality Bar).** Passing tests are necessary (60/100 baseline), never sufficient. Before accepting, inspect `cc:cc_receipt` + `cc:cc_diff` against all four tiers:
+   - **Correctness & robustness:** zero missed requirements, edge cases (nulls, concurrency, timeouts, permissions) handled, green independent `verify`, zero `TEST_TAMPERING`, `human_interventions` respected.
+   - **Architecture & cohesion:** deep modules (narrow interfaces hiding internal complexity), single responsibility, acyclic one-way dependencies, extensible without scatter-shot patching.
+   - **Readability & elegance:** intent-revealing names, shallow nesting / early returns (no god functions), zero copy-paste bloat, comments explain invariants/"why" (not what), matches repo conventions.
+   - **Evolution safety:** tests verify behavioral contracts (not brittle internals), backwards compatibility preserved, no new hidden debt.
+   If passing code fails tiers 2-4, do **not** accept as-is — dispatch a targeted `simplify` / `ai-slop-cleaner` refinement pass with the same `verify` commands before final acceptance.
 
 ## Route C workflow
 
