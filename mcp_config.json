@@ -6,6 +6,12 @@
         "${PLUGIN_ROOT}/mcp/server.mjs"
       ],
       "tools": {
+        "cc_start": {
+          "eager": true
+        },
+        "cc_receipt": {
+          "eager": true
+        },
         "cc_run": {
           "eager": true
         },

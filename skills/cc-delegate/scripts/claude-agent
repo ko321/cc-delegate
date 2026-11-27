@@ -2,7 +2,7 @@
 """Lightweight Claude Code delegation runner, watchdog, and live monitor.
 
 Zero third-party dependencies. Inherits user's ~/.claude/settings.json
-(Magpie proxy, model selection, OMC/superpowers plugins) unless explicitly
+(upstream proxy, model selection, local plugins/skills) unless explicitly
 overridden via --model or --effort.
 """
 
@@ -1134,7 +1134,7 @@ class StreamMonitor:
             ev = obj.get("event") or {}
             ev_type = ev.get("type")
             if ev_type == "ping":
-                # CRITICAL: Magpie/proxy emits pings while stalled; do NOT reset last_substantive_at!
+                # CRITICAL: Upstream proxies may emit pings while stalled; do NOT reset last_substantive_at!
                 self.state["ping_count"] = self.state.get("ping_count", 0) + 1
                 self.state["last_ping_at"] = now
                 return

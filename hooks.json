@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node /Users/bytedance/.gemini/config/plugins/cc-delegate/hooks/session-start.mjs",
+        "command": "node -e \"const fs=require('fs'),os=require('os'),p=require('path'),u=require('url'),e=process.env;const c=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,p.join(os.homedir(),'.gemini','config','plugins','cc-delegate')].filter(Boolean);const s=c.map(d=>p.resolve(d,'hooks','session-start.mjs')).find(f=>fs.existsSync(f));if(s){import(u.pathToFileURL(s).href).catch(()=>process.stdout.write('{}\\n'));}else{process.stdout.write('{}\\n');}\"",
         "timeout": 3
       }
     ]
