@@ -202,7 +202,7 @@ class Checks(unittest.TestCase):
         subprocess.run(["node", "--check", MCP], check=True, timeout=5)
         args = runner.build_parser().parse_args(["run", "hi"])
         self.assertEqual((args.idle_timeout, args.tool_timeout, args.max_time, args.retries, args.heartbeat), (600, 600, 0, 0, 30))
-        self.assertEqual((args.mode, args.model, args.effort), ("code", None, None))
+        self.assertEqual((args.mode, args.model, args.effort), ("auto", None, None))
         self.assertEqual((getattr(args, "verify", False), getattr(args, "scope", False), getattr(args, "criteria", False)), (None, None, None))
         self.assertEqual((args.auto_fix_max, args.review_threshold), (1, 200))
         self.assertFalse(args.detach or args.quiet_stream or args.auto_review)
@@ -390,6 +390,23 @@ class Checks(unittest.TestCase):
             tool(m, "Edit", "main.py")
         tool(m, "Bash", "", "one failed check")
         self.assertFalse(m.check_thrash())
+
+    def test_permission_denials_thrash_only_when_consecutive(self):
+        monitor = runner.StreamMonitor({}, str(self.tmp / "events.jsonl"), str(self.tmp / "state.json"))
+        denials = [
+            ("Bash", "", True, "Permission to run 'ls' was denied"),
+            ("Bash", "", True, "'git status' REQUIRES APPROVAL"),
+            ("Edit", "main.py", True, "Blocked by the auto mode classifier"),
+        ]
+        for interruption in (("Read", "", False, "ok"), ("Bash", "", True, "command not found")):
+            with self.subTest(interruption=interruption):
+                monitor.reset_attempt()
+                monitor.record_tool_results(denials[:2])
+                self.assertFalse(monitor.check_thrash())
+                monitor.record_tool_results([interruption, *denials[:2]])
+                self.assertFalse(monitor.check_thrash())
+                monitor.record_tool_results(denials[2:])
+                self.assertIn("blocked by permissions 3 times in a row", monitor.check_thrash())
 
     def test_repair_resumes_only_repairable_failures(self):
         data = self.run_task("repair", "NO_CHANGE", "--criteria", "token=known_1234567", "--verify", "test -f result.txt")

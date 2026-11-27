@@ -14,11 +14,13 @@ Antigravity owns design, task breakdown, and final acceptance. Local Claude Code
 ## Orchestration Discipline (4 Iron Laws)
 
 1. **Architectural Contract First.** Before delegating, read the repo's `CLAUDE.md` (if present) and existing module layout. Spell out **module boundaries, target file decomposition, size/coupling limits, and code-style constraints** inside `criteria`/`prompt` — not just functional behavior.
-2. **Active OMC Specialist Routing.** Do not default to bare single-thread prompting when specialized `oh-my-claudecode` capabilities fit better:
-   - Multi-file independent edits: `omc: "ultrawork"`
+   **Micro-Slice Delegation.** Split non-trivial work into independently verifiable tasks of 1-3 files each. Review the diff and confirm direction before launching the next slice; never delegate a large multi-module rewrite in one call.
+2. **Active OMC Specialist Routing.** Use these OMC v5.8.7 skills and agents instead of bare single-thread prompts when they fit:
+   - Multi-file implementation: `omc: "execute"`; independent parallel edits within a slice: `omc: "team"`
    - Feature + unit tests: `omc: "tdd"` or `agent: "oh-my-claudecode:test-engineer"`
    - Bug diagnosis / CI fix: `agent: "oh-my-claudecode:debugger"` or `omc: "fix-ci"`
-   - Structural cleanup / readability / modularization: `agent: "oh-my-claudecode:code-simplifier"`
+   - Structural cleanup: `omc: "ai-slop-cleaner"` or `agent: "oh-my-claudecode:code-simplifier"`
+   - Check acceptance evidence: `omc: "verify"`
    - Deep read-only review (`mode: "review"`): `agent: "oh-my-claudecode:code-reviewer"` or `agent: "oh-my-claudecode:security-reviewer"`
    - Frontend / visual craft: `agent: "oh-my-claudecode:designer"`
    - Omit `omc`/`agent` for tiny single-file fixes. The runner automatically instructs Claude to skip redundant brainstorming/planning/nested-review rituals handled by Antigravity.

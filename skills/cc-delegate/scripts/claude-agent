@@ -964,6 +964,7 @@ class StreamMonitor:
         self.tool_calls = {}
         self.error_signature = None
         self.error_count = 0
+        self.permission_denied_count = 0
         self.pending_edits = set()
         self.edit_failures = {}
         self.thrash_reason = ""
@@ -978,16 +979,24 @@ class StreamMonitor:
                     self.pending_edits.add(os.path.normpath(path))
                 else:
                     clean_progress = True
-            if not is_error:
                 self.error_signature, self.error_count = None, 0
+                self.permission_denied_count = 0
                 continue
             had_error = True
+            if re.search(r"permission.{0,30}(?:denied|rejected|blocked)|requires approval|"
+                         r"auto mode classifier|not allowed.{0,30}permission", text, re.IGNORECASE):
+                self.permission_denied_count += 1
+                if self.permission_denied_count >= 3 and not self.thrash_reason:
+                    self.thrash_reason = (f"{tool} blocked by permissions 3 times in a row "
+                                          "(ensure --mode auto or allow command)")
+            else:
+                self.permission_denied_count = 0
             first_line = text.strip().partition("\n")[0]
             signature = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?", "", first_line)
             signature = (tool, " ".join(re.sub(r"\d+", "", signature).split())[:80])
             self.error_count = self.error_count + 1 if signature == self.error_signature else 1
             self.error_signature = signature
-            if self.error_count >= 5:
+            if self.error_count >= 5 and not self.thrash_reason:
                 self.thrash_reason = f"{tool} returned the same error 5 times in a row: {signature[1]}"
         if had_error:
             for name in sorted(self.pending_edits):
@@ -2669,7 +2678,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--prompt-file", help="Read prompt from file")
     pr.add_argument("--task", type=sanitize_task_name, help="Task identifier (used for logs, state, and --resume)")
     pr.add_argument("--cwd", default=os.getcwd(), help="Working directory (must be valid project/workspace)")
-    pr.add_argument("--mode", choices=["code", "auto", "review"], default="code")
+    pr.add_argument("--mode", choices=["code", "auto", "review"], default="auto")
     pr.add_argument("--dont-ask", action="store_true", help="Use Claude --permission-mode dontAsk")
     pr.add_argument("--resume", nargs="?", const="__AUTO__", help="Resume previous session (or pass explicit session ID)")
     pr.add_argument("--new", action="store_true", help="Ignore previous saved session for --task")
