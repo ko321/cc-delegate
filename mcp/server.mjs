@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.resolve(__dirname, '..', 'skills', 'cc-delegate', 'scripts', 'claude-agent');
 const RUNS_ROOT = path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'cc-delegate', 'runs');
+const COLLABORATION_PREVIEW = process.env.CC_DELEGATE_COLLABORATION_PREVIEW === '1';
 
 const runProperties = {
   task: { type: 'string', description: 'Short task slug for state, dashboard, and resume' },
@@ -21,20 +22,19 @@ const runProperties = {
   verify: { type: 'array', items: { type: 'string' }, description: 'Shell checks authorized by the caller, run independently in cwd' },
   scope: { type: 'array', items: { type: 'string' }, description: 'Allowed relative paths or directory prefixes' },
   criteria: { type: 'array', items: { type: 'string' }, description: 'Acceptance criteria' },
+  skills: { type: 'array', items: { type: 'string' }, description: 'Skills to load with the Skill tool' },
   autoFixMax: { type: 'integer', minimum: 0, default: 1 },
-  autoReview: { type: 'boolean', default: false },
-  reviewThreshold: { type: 'integer', minimum: 0, default: 200 },
+  autoReview: { type: 'boolean', default: false }, reviewThreshold: { type: 'integer', minimum: 0, default: 200 },
 };
 
+const receiptIdProperty = { type: 'string', pattern: '^[0-9a-f]{32}$', minLength: 32, maxLength: 32, description: 'Exact receipt_id from the reviewed cc_receipt result' };
+const validReceiptId = value => typeof value === 'string' && value.length === 32 && /^[0-9a-f]{32}$/.test(value);
 const TOOLS = [
   {
     name: 'cc_start',
     description: 'Start a delegated Claude Code task in the background. Follow it with cc_status and collect the result with cc_receipt.',
-    inputSchema: {
-      type: 'object',
-      required: ['cwd', 'prompt'],
-      properties: { ...runProperties, autoReview: { type: 'boolean', default: true } },
-    },
+    inputSchema: { type: 'object', required: ['cwd', 'prompt'],
+      properties: { ...runProperties, autoReview: { type: 'boolean', default: true } } },
   },
   {
     name: 'cc_receipt',
@@ -45,49 +45,47 @@ const TOOLS = [
     name: 'cc_run',
     description: 'Run a delegated Claude Code task synchronously and return a compact summary (<=4KB).',
     inputSchema: {
-      type: 'object',
+      type: 'object', required: ['cwd', 'prompt'],
       properties: {
         ...runProperties,
         idleTimeout: { type: 'integer', description: 'Seconds without output before liveness probe / stall (default 600)' },
         toolTimeout: { type: 'integer', description: 'Seconds while tool executes before liveness probe / stall (default 600)' },
         maxTime: { type: 'integer', description: 'Wall-clock limit in seconds (0 = unlimited, default 0)' },
       },
-      required: ['cwd', 'prompt'],
     },
   },
   {
     name: 'cc_status',
     description: 'Check status of recorded Claude Code delegated runs (all runs or a single task).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task: { type: 'string', description: 'Optional task slug to filter' },
-      },
-    },
+    inputSchema: { type: 'object', properties: { task: { type: 'string', description: 'Optional task slug to filter' } } },
   },
   {
     name: 'cc_stop',
     description: 'Stop a running Claude Code delegated task cleanly while preserving session_id.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task: { type: 'string', description: 'Task slug to stop' },
-      },
-      required: ['task'],
-    },
+    inputSchema: { type: 'object', properties: { task: { type: 'string', description: 'Task slug to stop' } }, required: ['task'] },
   },
   {
     name: 'cc_diff',
-    description: 'Inspect git status, diff stat, and bounded git diff (<=6KB) for a delegated task.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task: { type: 'string', description: 'Task slug to inspect diff for' },
-      },
-      required: ['task'],
-    },
+    description: 'Inspect bounded git diff and stats. Pass receipt_id from cc_receipt to review that recorded delivery; omit it for a task-level view.',
+    inputSchema: { type: 'object', properties: { task: { type: 'string', description: 'Task slug to inspect diff for' }, receipt_id: receiptIdProperty }, required: ['task'] },
+  },
+  {
+    name: 'cc_rework',
+    description: 'Send a finished task back into its same Claude Code session with feedback on the specified receipt. The contract is unchanged; a new receipt follows. Default limit is 3 rounds.',
+    inputSchema: { type: 'object', required: ['task', 'receipt_id', 'prompt'], properties: { task: { type: 'string', description: 'Task slug to rework' },
+      receipt_id: receiptIdProperty,
+      prompt: { type: 'string', description: 'What failed acceptance and why: file, line, expected behavior' },
+      maxRounds: { type: 'integer', minimum: 1, description: 'Raise the round limit for this task' } } },
   },
 ];
+if (COLLABORATION_PREVIEW) {
+  TOOLS[0].inputSchema.properties.collaborative = { type: 'boolean', default: false, description: 'Allow design questions at turn boundaries in a clean Git checkout' };
+  const ids = ['task', 'task_id', 'run_id', 'question_id'];
+  const properties = { ...Object.fromEntries(ids.map(key => [key, { type: 'string' }])),
+    contract_revision: { type: 'integer' }, answer: { type: 'string', maxLength: 4000 } };
+  TOOLS.push({ name: 'cc_answer', description: 'Answer the current design question using IDs from cc_receipt; resumes the native session once.',
+    inputSchema: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false } });
+}
 
 function sanitizeTask(name) {
   const slug = String(name || '').trim().replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -119,18 +117,50 @@ function gateFields(data = {}) {
     verifyResults: data.verify_results ?? [],
     autoFixUsed: data.auto_fix_used ?? 0,
     diffLines: data.diff_lines ?? null,
-    reviewSummary: data.review_summary ?? '',
+    reviewSummary: data.review_summary ?? '', toolUsage: data.tool_usage ?? null,
   };
+}
+
+function unavailableCollaboration(view) {
+  return { ...Object.fromEntries(['task_id', 'run_id', 'session_id', 'contract_revision'].map(key => [key, view?.[key]])),
+    status: 'unknown', verification: 'stale', question: null, answer_allowed: false,
+    recovery: { reason: 'freshness_unavailable', next_actions: ['inspect_partial_diff'], automatic_replay: false },
+    delivery_evidence: { current: null, history: [], omitted_rounds: 0, brain_consumption: 'unknown', brain_acceptance: 'unknown' }, observed_execution: { coverage: 'unknown' }, team_readiness: { capability: 'unsupported', ready: false, quiescence: 'unknown', reason: 'freshness_unavailable' } };
+}
+function boundedCollaboration(view) {
+  if (Buffer.byteLength(JSON.stringify(view)) <= 2300) return view;
+  const result = { ...view, ...(view.question ? { question: { ...view.question,
+    text: clampStr(view.question.text, 120), evidence: [], truncated: true } } : {}) };
+  const evidence = view.delivery_evidence;
+  if (evidence) result.delivery_evidence = { ...evidence, history: [], truncated: true,
+    omitted_rounds: evidence.omitted_rounds + evidence.history.length,
+    current: evidence.current ? { ...evidence.current, phases: Object.fromEntries(
+      Object.entries(evidence.current.phases).map(([phase, fact]) => [phase, { outcome: fact.outcome }])) } : null };
+  return result;
+}
+
+function handleCcAnswer({ task, ...payload }) {
+  if (!task || sanitizeTask(task) !== task) return textResult('Missing or invalid task', true);
+  const result = runnerJson(['answer', '--', task], JSON.stringify(payload));
+  return result ? textResult(boundedCollaboration(result), !!result.error) : textResult('Answer delivery uncertain; check cc_receipt', true);
 }
 
 function handleCcReceipt(args) {
   const task = sanitizeTask(args.task);
   if (!task) return textResult('Missing or invalid task', true);
   const runDir = path.join(RUNS_ROOT, task);
+  if (existsSync(path.join(runDir, 'collaboration.json'))) {
+    const data = runnerJson(['collaboration-status', '--with-receipt', '--', task]);
+    if (!data || data.error) return textResult(data?.error || 'Collaboration status unavailable', true);
+    const { receipt, ...view } = data;
+    const result = { ...receipt, task, status: view.status, ready: Boolean(receipt), collaboration: boundedCollaboration(view) };
+    if (Buffer.byteLength(JSON.stringify(result)) <= 3072) return textResult(result);
+    return textResult({ task, status: view.status, ready: false, collaboration: result.collaboration, receiptTruncated: true });
+  }
   const receipt = readJsonSafe(path.join(runDir, 'receipt.json'));
   if (receipt) {
     const { humanIntervened, interventionsCount } = interventionFields(receipt);
-    const text = JSON.stringify({ ...receipt, humanIntervened, interventionsCount });
+    const text = JSON.stringify({ ...receipt, humanIntervened, interventionsCount, brainReworked: Boolean(receipt.brain_reworked) });
     return text.length <= 3072 ? textResult(text) : textResult('Receipt exceeds 3072 characters', true);
   }
   const st = readJsonSafe(path.join(runDir, 'state.json'));
@@ -167,28 +197,33 @@ function loadRuns(taskFilter) {
     if (st) {
       const runDir = path.join(RUNS_ROOT, name);
       const receipt = readJsonSafe(path.join(runDir, 'receipt.json'), {});
-      const data = { ...receipt, ...st };
-      const { gateVerdict, flags, autoFixUsed, diffLines, verifyResults } = gateFields(data);
+      let data = { ...receipt, ...st };
+      if (existsSync(path.join(runDir, 'collaboration.json'))) {
+        const fresh = runnerJson(['collaboration-status', '--run-state', '--', name]);
+        data = fresh && !fresh.error ? fresh : { ...data, status: 'unknown', gate_verdict: null, verify_results: [], flags: [], review_summary: '', collaboration: unavailableCollaboration(data.collaboration) };
+      }
+      const { gateVerdict, flags, autoFixUsed, diffLines, verifyResults, toolUsage } = gateFields(data);
       const { humanIntervened, interventionsCount } = readInterventionFields(runDir, data);
       runs.push({
         task: st.task,
-        status: st.status,
+        status: data.status,
         mode: st.mode,
         cwd: st.cwd,
         model: st.model || 'default',
         turns: st.turns || 0,
-        retriesUsed: st.retries_used || 0,
-        sessionId: st.session_id || '',
+        retriesUsed: st.retries_used || 0, sessionId: st.session_id || '',
         lastAction: st.last_action || '',
         costUsd: st.cost_usd ?? null,
         updatedAt: st.updated_at || null,
+        ...(data.collaboration ? { collaboration: boundedCollaboration(data.collaboration) } : {}),
         gateVerdict,
         flagsCount: flags.length,
         autoFixUsed,
         diffLines,
+        toolUsage,
         verifyPassed: verifyResults.length ? verifyResults.every(check => check.passed) : null,
-        humanIntervened,
-        interventionsCount,
+        humanIntervened, interventionsCount,
+        brainReworked: Boolean(data.brain_reworked), reworkCount: data.rework_count ?? 0,
       });
     }
   }
@@ -197,8 +232,7 @@ function loadRuns(taskFilter) {
 }
 
 function handleCcStatus(args) {
-  const runs = loadRuns(args?.task);
-  return { content: [{ type: 'text', text: JSON.stringify({ runs }, null, 2) }] };
+  return { content: [{ type: 'text', text: JSON.stringify({ runs: loadRuns(args?.task) }, null, 2) }] };
 }
 
 function handleCcStop(args) {
@@ -214,32 +248,45 @@ function handleCcStop(args) {
   }
 }
 
+function handleCcRework({ task, receipt_id, prompt, maxRounds }) {
+  if (typeof task !== 'string' || !task || sanitizeTask(task) !== task) return textResult('Missing or invalid task', true);
+  if (!validReceiptId(receipt_id)) return textResult('Expected receipt_id from the reviewed cc_receipt', true);
+  if (typeof prompt !== 'string' || !prompt.trim()) return textResult('Missing required parameter: prompt', true);
+  if (maxRounds !== undefined && !(Number.isSafeInteger(maxRounds) && maxRounds >= 1)) return textResult('maxRounds must be a positive safe integer', true);
+  const limit = maxRounds === undefined ? [] : [`--max-rounds=${maxRounds}`];
+  // Feedback stays on stdin; a leading dash cannot turn it into a CLI option.
+  const result = runnerJson(['rework', `--receipt-id=${receipt_id}`, ...limit, '--', task, '-'], prompt);
+  return result ? textResult(result, !!result.error) : textResult('Rework delivery uncertain; check cc_status', true);
+}
+
+// All three core-backed reads/commands consume JSON without relaying stderr.
+function runnerJson(argv, input) {
+  let stdout = '';
+  try {
+    stdout = execFileSync(RUNNER_PATH, argv, { input, encoding: 'utf-8', timeout: 15000,
+      maxBuffer: 1024 * 1024, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+  } catch (err) {
+    stdout = typeof err.stdout === 'string' ? err.stdout : '';
+  }
+  try { return JSON.parse(stdout); } catch { return null; }
+}
+
 function handleCcDiff(args) {
   const task = sanitizeTask(args?.task);
-  if (!task) {
-    return { isError: true, content: [{ type: 'text', text: 'Missing required parameter: task' }] };
-  }
-  const runDir = path.join(RUNS_ROOT, task);
-  const st = readJsonSafe(path.join(runDir, 'state.json'));
-  if (!st) {
-    return { isError: true, content: [{ type: 'text', text: `Run not found: ${task}` }] };
-  }
-  let gitDiff = '';
-  const patchFile = path.join(runDir, 'diff.patch');
-  if (existsSync(patchFile)) {
-    gitDiff = readFileSync(patchFile, 'utf-8');
-  } else if (st.cwd && existsSync(st.cwd)) {
-    try {
-      gitDiff = execFileSync('git', ['diff'], { cwd: st.cwd, encoding: 'utf-8', timeout: 4000 });
-    } catch {
-      // ignore
-    }
-  }
+  const receiptId = args?.receipt_id, bound = receiptId !== undefined;
+  const fail = (error, http_status) => textResult(bound ? { error, http_status } : error, true);
+  if (!task) return fail('Missing required parameter: task', 400);
+  if (bound && !validReceiptId(receiptId)) return fail('Expected receipt_id from the reviewed cc_receipt', 400);
+  const pin = bound ? [`--receipt-id=${receiptId}`] : [];
+  const data = runnerJson(['task-diff', '--runs-root', RUNS_ROOT, ...pin, '--', task]);
+  if (!data || typeof data !== 'object') return fail(`Unable to read diff for task: ${task}`, 500);
+  if (typeof data.error === 'string') return fail(data.http_status === 404 ? `Run not found: ${task}` : clampStr(data.error, 400), data.http_status);
+  if (bound && data.receipt_id !== receiptId) return fail('Recorded diff identity is unavailable', 500);
   const payload = {
-    task,
-    gitStatus: clampStr(st.git_status || '', 1200),
-    gitDiffStat: clampStr(st.git_diff_stat || '', 1200),
-    gitDiff: clampStr(gitDiff, 6000),
+    task, ...(bound ? { receipt_id: data.receipt_id } : {}),
+    gitStatus: clampStr(data.git_status || '', 1200),
+    gitDiffStat: clampStr(data.git_diff_stat || '', 1200),
+    gitDiff: clampStr(data.git_diff || '', 6000),
   };
   return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
 }
@@ -248,11 +295,12 @@ function runArguments(args, task, cwd, detach) {
   const mode = ['auto', 'code', 'review'].includes(args.mode) ? args.mode : 'auto';
   const flags = ['run', '--no-ui', '--quiet-stream', '--task', task, '--cwd', cwd, '--mode', mode];
   if (detach) flags.push('--detach');
+  if (args.collaborative === true) flags.push('--collaborative');
   for (const key of ['resume', 'worktree', 'omc', 'agent']) {
     if (typeof args[key] === 'string' && args[key].trim()) flags.push(`--${key}=${args[key].trim()}`);
     else if (args[key] === true && ['resume', 'worktree'].includes(key)) flags.push(`--${key}`);
   }
-  for (const key of ['verify', 'scope', 'criteria']) {
+  for (const key of ['verify', 'scope', 'criteria', 'skills']) {
     if (args[key] === undefined) continue;
     if (!Array.isArray(args[key]) || args[key].some(value => typeof value !== 'string')) {
       throw new Error(`${key} must be an array of strings`);
@@ -285,6 +333,9 @@ function compactRunResult(result) {
 }
 
 function handleCcRun(args, detach = false) {
+  if (args.collaborative !== undefined && (typeof args.collaborative !== 'boolean' || (args.collaborative && (!detach || !COLLABORATION_PREVIEW)))) {
+    return textResult('Collaborative start requires cc_start with the local preview enabled', true);
+  }
   const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
   if (!prompt) return textResult('Missing required parameter: prompt', true);
   if (typeof args.cwd !== 'string' || !args.cwd.trim()) return textResult('Missing required parameter: cwd', true);
@@ -371,9 +422,11 @@ async function handleRequest(req) {
       if (toolName === 'cc_run') result = await handleCcRun(args);
       else if (toolName === 'cc_start') result = await handleCcRun(args, true);
       else if (toolName === 'cc_receipt') result = handleCcReceipt(args);
+      else if (toolName === 'cc_answer' && COLLABORATION_PREVIEW) result = handleCcAnswer(args);
       else if (toolName === 'cc_status') result = handleCcStatus(args);
       else if (toolName === 'cc_stop') result = handleCcStop(args);
       else if (toolName === 'cc_diff') result = handleCcDiff(args);
+      else if (toolName === 'cc_rework') result = handleCcRework(args);
       else result = textResult(`Unknown tool: ${toolName}`, true);
     } catch (err) {
       result = textResult(err.message, true);

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """v3 verification: local Git, mock executables, loopback HTTP, and stdio only."""
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import http.client
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -42,6 +45,8 @@ def send(type_, **fields):
     print(json.dumps({"type": type_, **fields}), flush=True)
 
 if "Semantic review only" in prompt:
+    if os.environ.get("MOCK_REVIEW_WRITES"):
+        (cwd / "review-output.txt").write_text("unexpected review output\n")
     print('mock review diagnostic', file=sys.stderr)
     send("assistant", message={"content": [{"type": "text", "text": "CONCERNS: edge case secret=mock_secret_123456 " + "w" * 700}]})
     sys.exit(0)
@@ -50,6 +55,29 @@ sid = {} if "NO_SESSION" in prompt else {"session_id": "mock-session"}
 if "FIXTURE_WORKTREE" in prompt:
     cwd = Path(os.environ["MOCK_WORKTREE"])
 send("system", subtype="init", model="mock-model", cwd=str(cwd), **sid)
+
+def tool_use(tid, name, inp):
+    send("assistant", message={"content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]})
+    send("user", message={"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": False, "content": "ok"}]})
+
+if "TOOL RIG" in prompt and "TOOL RIG MANY" not in prompt:
+    # Names and counts only may reach the receipt; the input must not.
+    for tid, name, inp in (("rig-skill", "Skill", {"skill": "superpowers:test-driven-development", "args": "rig_input_canary"}),
+                           ("rig-read", "Read", {"file_path": "rig_input_canary.py"}),
+                           ("rig-edit", "Edit", {"file_path": "rig_input_canary.py"}),
+                           ("rig-bash", "Bash", {"command": "echo rig_input_canary"})):
+        tool_use(tid, name, inp)
+if "TOOL RIG MANY" in prompt:
+    for n in range(30):
+        tool_use(f"many-tool-{n}", f"mcp__x__tool{n}", {"k": "rig_input_canary"})
+    for n in range(20):
+        tool_use(f"many-skill-{n}", "Skill", {"skill": f"fixture-skill-{n}"})
+    # Names outside the accepted shape are dropped, never redacted into something that looks real.
+    tool_use("many-odd-skill", "Skill", {"skill": "token=rig_secret_123456"})
+    tool_use("many-odd-tool", "bad tool name!", {})
+if "Fix the root cause cleanly" in prompt:
+    for n in range(2):
+        tool_use(f"repair-read-{n}", "Read", {"file_path": "result.txt"})
 if "LOOP" in prompt:
     for n in range(5):
         send("assistant", message={"content": [{"type": "tool_use", "id": str(n), "name": "Bash", "input": {}}]})
@@ -61,6 +89,12 @@ if "SLOW" in prompt:
     time.sleep(1.4)
 if "TAMPER" in prompt:
     (cwd / "test_check.py").write_text("@pytest.mark.skip\ndef test_check():\n    assert True\n")
+elif "RESTORE_ALL" in prompt:
+    (cwd / "result.txt").write_text("original\n")
+elif "WRITE_SCOPED" in prompt:
+    (cwd / "allowed.txt").write_text("updated\n")
+    if "RESTORE_ORIGINAL" in prompt:
+        (cwd / "result.txt").write_text("original\n")
 elif "CREATE" in prompt:
     (cwd / "result.txt").write_text("ready\n" * (3 if "BIG" in prompt else 1))
     if "COMMIT" in prompt:
@@ -213,6 +247,18 @@ class Checks(unittest.TestCase):
         prompt = runner.build_prompt("do it", "auto", "tdd", ["one", "two"], ["src/"], ["make test"])
         for part in ("AC-1", "AC-2", "one", "two", "src/", "make test", "do it", "proof", "/oh-my-claudecode:tdd"):
             self.assertIn(part, prompt)
+        # Without skills the prompt is byte-for-byte what it was before the field existed.
+        for args, digest in ((("hi", "code", None), "646d61769f56b981"), (("hi", "review", None), "a3ed80a5735b83d5"),
+                             (("do it", "auto", "tdd", ["one", "two"], ["src/"], ["make test"]), "0b6cae6c1a9af759"),
+                             (("do it", "auto", "/oh-my-claudecode:verify", [], [], []), "d244e25894fed45b"),
+                             (("  padded  ", "code", None), "2be5dd6f834c57be")):
+            with self.subTest(args=args):
+                self.assertEqual(hashlib.sha256(runner.build_prompt(*args).encode()).hexdigest()[:16], digest)
+        # With skills the prompt names each one as a slash command and tells the executor to load it.
+        with_skills = runner.build_prompt("do it", "auto", None, skills=["tdd", "superpowers:simplify"])
+        self.assertIn("Load these skills with the Skill tool before you start, and follow them: /tdd, /superpowers:simplify",
+                      with_skills)
+        self.assertLess(with_skills.index("Load these skills"), with_skills.index("do it"))
         redacted = runner.redact_secrets(f"{SECRET} token=known_1234567 Authorization: Bearer abcdefghijklmnopqr")
         self.assertNotRegex(redacted, r"known_1234567|abcdefghijklmnopqr|sk-a123")
 
@@ -251,6 +297,100 @@ class Checks(unittest.TestCase):
         self.assertEqual(codes(gate), {"OUT_OF_SCOPE": "warn", "STRAY_FILES": "warn", "TEST_TAMPERING": "critical"})
         self.assertIn("diff --git a/staged.txt b/staged.txt", gate["diff"])
 
+    def test_git_gate_requires_staged_delivery_to_match_the_worktree(self):
+        self.git("init", "-q")
+        result = self.cwd / "result.txt"
+        result.write_text("original\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        baseline = runner.capture_baseline(str(self.cwd))
+        result.write_text("draft\n")
+        self.git("add", "result.txt")
+        result.write_text("final\n")
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code")
+        self.assertEqual(verdict, "escalate")
+        self.assertEqual([(f["code"], f["files"]) for f in gate["flags"]],
+                         [("UNVERIFIED_STAGED_CONTENT", ["result.txt"])])
+        self.assertEqual(self.git("show", ":result.txt"), "draft")
+
+        self.git("add", "result.txt")
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code")
+        self.assertEqual((verdict, gate["files_changed"]), ("pass", ["result.txt"]))
+
+    def test_git_gate_does_not_trust_hidden_index_entries_in_a_subdirectory(self):
+        self.git("init", "-q")
+        subdir = self.cwd / "src"
+        subdir.mkdir()
+        result = subdir / "result.txt"
+        result.write_text("original\n")
+        self.git("add", "src/result.txt")
+        self.git("commit", "-qm", "baseline")
+        baseline = runner.capture_baseline(str(subdir))
+        result.write_text("staged turn\n")
+        self.git("add", "src/result.txt")
+        result.write_text("different worktree turn\n")
+        self.git("update-index", "--assume-unchanged", "src/result.txt")
+        verdict, gate = runner.run_deterministic_gate(str(subdir), baseline, "review", verify_cmds=["true"])
+        self.assertEqual(verdict, "escalate")
+        flag = next(flag for flag in gate["flags"] if flag["code"] == "UNVERIFIED_STAGED_CONTENT")
+        self.assertEqual(flag["files"], ["result.txt"])
+        self.assertEqual(gate["verify_results"], [])
+        self.assertEqual(self.git("show", ":src/result.txt"), "staged turn")
+
+    def test_git_gate_distinguishes_preexisting_staged_work_from_new_changes(self):
+        self.git("init", "-q")
+        for name in ("existing.txt", "result.txt"):
+            (self.cwd / name).write_text("original\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        self.git("rm", "--cached", "existing.txt")
+        baseline = runner.capture_baseline(str(self.cwd))
+        (self.cwd / "result.txt").write_text("delivered\n")
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code")
+        self.assertEqual((verdict, gate["files_changed"]), ("pass", ["result.txt"]))
+
+        (self.cwd / "existing.txt").write_text("revised\n")
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code")
+        self.assertEqual(verdict, "escalate")
+        self.assertIn("UNVERIFIED_STAGED_CONTENT", codes(gate))
+        self.assertEqual(self.git("diff", "--cached", "--name-status"), "D\texisting.txt")
+
+    def test_harness_state_is_not_a_task_change(self):
+        # Inherited oh-my-claudecode hooks write agent state into the worker's cwd.
+        # It is not task output: it must not flag scope, crowd the diff, or hide
+        # real files. Only that observed source is exempt; other new untracked
+        # files still count.
+        self.git("init", "-q")
+        (self.cwd / "first.txt").write_text("base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        baseline = runner.capture_baseline(str(self.cwd))
+        (self.cwd / "first.txt").write_text("phase one\n")
+        (self.cwd / "second.txt").write_text("approved default\n")
+        for i in range(39):
+            path = self.cwd / ".omc" / "state" / "session-end-jobs" / "runs" / f"job-{i}" / "callback" / "result.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{"armed": true}\n')
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code", scope=["first.txt", "second.txt"])
+        self.assertEqual((verdict, codes(gate)), ("pass", {}))
+        self.assertEqual(gate["files_changed"], ["first.txt", "second.txt"])
+        self.assertEqual(gate["diff_lines"], {"added": 2, "deleted": 1, "total": 3})
+        self.assertNotIn(".omc", gate["diff"])
+        # Any other new untracked file is still a real out-of-scope change.
+        (self.cwd / "notes.md").write_text("unrelated\n")
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code", scope=["first.txt", "second.txt"])
+        self.assertEqual(codes(gate), {"OUT_OF_SCOPE": "warn"})
+        self.assertEqual(next(f for f in gate["flags"] if f["code"] == "OUT_OF_SCOPE")["files"], ["notes.md"])
+        # A tracked harness file is still real content: only new untracked state is ignored.
+        (self.cwd / ".omc").mkdir(exist_ok=True)
+        (self.cwd / ".omc" / "config.json").write_text('{"tracked": 1}\n')
+        self.git("add", ".omc/config.json")
+        self.git("commit", "-qm", "tracked harness file")
+        baseline = runner.capture_baseline(str(self.cwd))
+        (self.cwd / ".omc" / "config.json").write_text('{"tracked": 2}\n')
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code")
+        self.assertEqual((verdict, gate["files_changed"]), ("pass", [".omc/config.json"]))
+
     def test_git_line_count_uses_numstat_for_clean_tracked_files(self):
         self.git("init", "-q")
         source = self.cwd / "repeated.txt"
@@ -287,6 +427,22 @@ class Checks(unittest.TestCase):
         self.git("commit", "-qm", "first")
         verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code")
         self.assertEqual((verdict, gate["files_changed"], gate["diff_lines"]["added"]), ("pass", ["first.txt"], 1))
+
+    def test_non_git_gate_does_not_accept_an_unreadable_delivery(self):
+        subdir = self.cwd / "nested"
+        subdir.mkdir()
+        (subdir / "result.txt").write_text("before\n")
+        baseline = runner.capture_baseline(str(self.cwd))
+        subdir.chmod(0)
+        try:
+            if os.access(subdir, os.R_OK | os.X_OK):
+                self.skipTest("Cannot simulate an unreadable directory under this account")
+            verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "review", verify_cmds=["true"])
+        finally:
+            subdir.chmod(0o700)
+        self.assertEqual(verdict, "escalate")
+        self.assertIn("DELIVERY_EVIDENCE_STALE", codes(gate))
+        self.assertEqual(gate["verify_results"], [])
 
     def test_non_git_snapshot_and_added_line_flags(self):
         self.assertTrue(hasattr(runner, "capture_baseline"))
@@ -355,6 +511,30 @@ class Checks(unittest.TestCase):
         self.assertIn("time limit", check["output_tail"])
         self.assertEqual(runner.compute_gate_verdict([], thrash_detected=True), "escalate")
 
+    def test_verification_cannot_certify_files_left_by_the_check_itself(self):
+        data = self.run_task("verify-drift", "CREATE", "--scope", "result.txt",
+                             "--verify", "printf 'generated\\n' > generated.txt; test -f result.txt", rc=1)
+        self.assertEqual((data["status"], data["gate_verdict"], data["auto_fix_used"]), ("failed", "escalate", 0))
+        self.assertEqual(data["verify_results"], [])
+        self.assertIn("DELIVERY_EVIDENCE_STALE", codes(data))
+        self.assertIn("generated.txt", data["files_changed"])
+        self.assertEqual(len(self.seen()), 1)
+
+    def test_gate_rejects_same_size_binary_changes_during_verification(self):
+        self.git("init", "-q")
+        binary = self.cwd / "result.bin"
+        binary.write_bytes(b"\0A")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        baseline = runner.capture_baseline(str(self.cwd))
+        binary.write_bytes(b"\0B")
+        verdict, gate = runner.run_deterministic_gate(str(self.cwd), baseline, "code",
+                                                       verify_cmds=["printf '\\000C' > result.bin"])
+        self.assertEqual(binary.read_bytes(), b"\0C")
+        self.assertEqual(verdict, "escalate")
+        self.assertIn("DELIVERY_EVIDENCE_STALE", codes(gate))
+        self.assertEqual(gate["verify_results"], [])
+
     def test_thrash_thresholds_reset_on_clean_progress(self):
         def monitor():
             return runner.StreamMonitor({"started_at": time.time()}, str(self.tmp / "events.jsonl"),
@@ -392,6 +572,42 @@ class Checks(unittest.TestCase):
             tool(m, "Edit", "main.py")
         tool(m, "Bash", "", "one failed check")
         self.assertFalse(m.check_thrash())
+
+    def test_tool_usage_pairs_each_result_with_its_own_call(self):
+        monitor = runner.StreamMonitor({}, str(self.tmp / "events.jsonl"), str(self.tmp / "state.json"), quiet_stream=True)
+
+        def call(tid, name, inp, error=False):
+            for kind, block in (("assistant", {"type": "tool_use", "id": tid, "name": name, "input": inp}),
+                                ("user", {"type": "tool_result", "tool_use_id": tid, "is_error": error,
+                                          "content": "boom" if error else "ok"})):
+                monitor.process_line(json.dumps({"type": kind, "message": {"content": [block]}}))
+
+        # A finished call releases its id, so a long run does not keep one entry per call.
+        for n in range(500):
+            call(f"ok-{n}", "Skill", {"skill": "tdd"})
+        self.assertEqual(len(monitor.named_tool_ids), 0)
+        monitor.reset_attempt()
+        # A reused id belongs to the call that most recently made it: the failed Bash call
+        # must not be charged to the Skill call that used the same id before.
+        call("dup", "Skill", {"skill": "tdd"})
+        call("dup", "Bash", {"command": "false"}, error=True)
+        self.assertEqual(monitor.skill_calls, [{"name": "tdd", "calls": 1, "errors": 0}])
+        self.assertEqual(monitor.tool_counts["Bash"], {"calls": 1, "errors": 1})
+
+    def test_tool_usage_counts_every_dropped_name_as_omitted(self):
+        monitor = runner.StreamMonitor({}, str(self.tmp / "events.jsonl"), str(self.tmp / "state.json"), quiet_stream=True)
+        for n in range(5):
+            monitor.observe_tool_use("Skill", {"skill": "bad name!"}, f"s{n}")
+        for n in range(3):
+            monitor.observe_tool_use("Agent", {"subagent_type": "bad type!"}, f"a{n}")
+        monitor.observe_tool_use("bad tool name!", {}, "t")
+        # Nine names were dropped, and the receipt says so instead of staying silent.
+        self.assertEqual((monitor.omitted_tools, monitor.skill_calls, monitor.subagent_calls), (9, [], []))
+        # A secret-shaped name is dropped like any other malformed name. Redacting it in place
+        # would leave a skill called "[REDACTED]" in the receipt, which never ran.
+        monitor.reset_attempt()
+        monitor.observe_tool_use("Skill", {"skill": "sk-abcdefghij1234"}, "secret")
+        self.assertEqual((monitor.omitted_tools, monitor.skill_calls), (1, []))
 
     def test_permission_denials_thrash_only_when_consecutive(self):
         monitor = runner.StreamMonitor({}, str(self.tmp / "events.jsonl"), str(self.tmp / "state.json"))
@@ -441,6 +657,237 @@ class Checks(unittest.TestCase):
         data = self.run_task("execution-error", "FAIL_EXEC", rc=7)
         self.assertEqual(data["auto_fix_used"], 0)
 
+    def test_skills_field_enters_the_contract(self):
+        data = self.run_task("skills-contract", "CREATE", "--skills", "tdd", "--skills", "simplify",
+                             "--verify", "test -f result.txt")
+        self.assertEqual((data["status"], data["gate_verdict"]), ("done", "pass"))
+        self.assertEqual(self.read("skills-contract", "contract.json")["contract_skills"], ["tdd", "simplify"])
+        self.assertEqual(self.read("skills-contract", "state.json")["skills"], ["tdd", "simplify"])
+        # The detached handoff carries the field in its payload, like the other contract fields.
+        (self.cwd / "result.txt").unlink()
+        self.run_task("skills-detached", "CREATE", "--skills", "tdd", "--detach", "--verify", "test -f result.txt")
+        self.assertEqual(self.wait_receipt("skills-detached")["tool_usage"]["prescribed"],
+                         [{"name": "tdd", "status": "not_loaded"}])
+        # The detached child restores the field from its payload before any state is written.
+        self.assertEqual(self.read("skills-detached", "state.json")["skills"], ["tdd"])
+
+    def test_a_bad_skill_name_stored_on_disk_never_reaches_an_executor(self):
+        # The entry point validates, but a contract can be hand-edited or written by an older
+        # version. Every later reader must reject it too, before an executor starts.
+        self.run_task("skills-stale", "CREATE", "--skills", "tdd")
+        path = self.runs / "skills-stale" / "contract.json"
+        for stored in (["bad name!", "-p"], "tdd", [None]):
+            with self.subTest(stored=stored):
+                path.write_text(json.dumps({"contract_scope": [], "contract_verify": [], "contract_criteria": [],
+                                            "contract_skills": stored}))
+                before = len(self.seen())
+                p = self.cli("steer", "skills-stale", "please continue")
+                self.assertEqual((p.returncode, json.loads(p.stdout)["ok"]), (1, False), p.stdout)
+                self.assertEqual(len(self.seen()), before, "an executor was launched with a stored name")
+                self.assertNotIn("running", [self.read("skills-stale", "state.json")["status"]])
+        # A string is iterated per character by a careless reader; it must be refused as a whole.
+        self.assertNotIn("/t, /d, /d", json.dumps(self.seen()))
+
+    def test_prescribed_comes_from_the_skills_field(self):
+        # The field is the only source: nothing is read from the prompt text any more.
+        data = self.run_task("skills-miss", "TOOL RIG CREATE", "--skills", "tdd", "--skills", "karpathy-guidelines",
+                             "--verify", "test -f result.txt")
+        self.assertEqual(data["tool_usage"]["prescribed"], [
+            {"name": "tdd", "status": "not_loaded"}, {"name": "karpathy-guidelines", "status": "not_loaded"}])
+        (self.cwd / "result.txt").unlink()
+        # The rig loads superpowers:test-driven-development, so the namespaced name reports loaded.
+        data = self.run_task("skills-hit", "TOOL RIG CREATE", "--skills", "superpowers:test-driven-development",
+                             "--verify", "test -f result.txt")
+        self.assertEqual(data["tool_usage"]["prescribed"], [
+            {"name": "superpowers:test-driven-development", "status": "loaded"}])
+        (self.cwd / "result.txt").unlink()
+        # A slash command in the prompt is no longer read as a prescription.
+        data = self.run_task("skills-unread", "Use /tdd + /simplify. TOOL RIG CREATE", "--verify", "test -f result.txt")
+        self.assertEqual(data["tool_usage"]["prescribed"], [])
+        (self.cwd / "result.txt").unlink()
+        # A leading slash is accepted and dropped; a duplicate is reported once.
+        data = self.run_task("skills-normalized", "CREATE", "--skills", "/tdd", "--skills", "tdd", "--verify", "test -f result.txt")
+        self.assertEqual(data["tool_usage"]["prescribed"], [{"name": "tdd", "status": "not_loaded"}])
+
+    def test_invalid_skill_name_is_rejected_before_the_executor_starts(self):
+        # The field is explicit, so a malformed name is an error for the caller, never dropped silently.
+        for bad in ("bad name!", "x" * 65, "sk-abcdefghij1234", ""):
+            with self.subTest(skills=bad):
+                p = self.cli("run", "--task", "skills-invalid", "--no-ui", "--quiet-stream", "--skills", bad,
+                             "--verify", "test -f result.txt", "CREATE")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("skills", (p.stderr or p.stdout).lower())
+        # No executor was ever launched, so the call log was never created.
+        self.assertFalse(self.calls.exists())
+        # A name is rejected because it looks like a secret; the error must not print it back.
+        for secret in ("sk-abcdefghij1234", "token=known_1234567"):
+            with self.subTest(skills=secret):
+                p = self.cli("run", "--task", "skills-invalid", "--no-ui", "--quiet-stream", "--skills", secret, "CREATE")
+                self.assertEqual(p.returncode, 2)
+                self.assertNotIn(secret, p.stderr + p.stdout)
+                self.assertIn("--skills", p.stderr)
+
+    def test_receipt_reports_tool_and_skill_usage(self):
+        data = self.run_task("rig", "TOOL RIG CREATE", "--verify", "test -f result.txt")
+        self.assertEqual((data["status"], data["gate_verdict"]), ("done", "pass"))
+        usage = data["tool_usage"]
+        self.assertEqual(usage["coverage"], "native_events")
+        self.assertEqual(usage["tools"], {"Read": {"calls": 1, "errors": 0}, "Edit": {"calls": 1, "errors": 0},
+                                          "Bash": {"calls": 1, "errors": 0}, "Skill": {"calls": 1, "errors": 0}})
+        self.assertEqual(usage["skills"], [{"name": "superpowers:test-driven-development", "calls": 1, "errors": 0}])
+        self.assertEqual((usage["subagents"], usage["omitted"]), ([], 0))
+        self.assertEqual(self.read("rig", "state.json")["tool_usage"]["coverage"], "native_events")
+        # The new field carries names and counts only. events.jsonl keeps its
+        # pre-existing tool summaries for the transcript view and is out of scope.
+        for name in ("receipt.json", "state.json"):
+            self.assertNotIn("rig_input_canary", (self.runs / "rig" / name).read_text(encoding="utf-8"))
+
+    def test_tool_usage_accumulates_across_auto_fix(self):
+        # No CREATE marker: the first attempt changes nothing, the gate reports
+        # EMPTY_DIFF and the repair attempt emits two more Read calls.
+        data = self.run_task("rig-fix", "TOOL RIG", "--verify", "test -f result.txt")
+        self.assertEqual((data["auto_fix_used"], data["status"]), (1, "done"))
+        tools = data["tool_usage"]["tools"]
+        self.assertEqual((tools["Read"]["calls"], tools["Skill"]["calls"], tools["Edit"]["calls"]), (3, 1, 1))
+        self.assertEqual(len(self.seen()), 2)
+
+    def test_tool_usage_is_bounded_and_drops_malformed_names(self):
+        data = self.run_task("rig-many", "TOOL RIG MANY CREATE", "--verify", "test -f result.txt")
+        usage = data["tool_usage"]
+        self.assertEqual((len(usage["tools"]), len(usage["skills"])), (12, 8))
+        # 31 tool kinds (30 fixtures plus Skill itself), 12 kept; plus one malformed tool
+        # name and one malformed skill name.
+        self.assertEqual(usage["omitted"], 31 - 12 + 1 + 1)
+        self.assertEqual(usage["skills"][0], {"name": "fixture-skill-0", "calls": 1, "errors": 0})
+        self.assertLessEqual((self.runs / "rig-many/receipt.json").stat().st_size, 2800)
+        for name in ("receipt.json", "state.json"):
+            raw = (self.runs / "rig-many" / name).read_text(encoding="utf-8")
+            self.assertNotIn("rig_secret_123456", raw)
+            self.assertNotIn("bad tool name", raw)
+            self.assertNotIn("rig_input_canary", raw)
+
+    def test_tool_usage_shrinks_last_in_a_full_receipt(self):
+        # Other fields are already minimal, so only tool_usage can give way. The
+        # prescribed load status is the last thing the receipt gives up.
+        usage = {"coverage": "native_events", "tools": {f"tool-{n}": {"calls": 9, "errors": 0} for n in range(12)},
+                 "skills": [{"name": f"skill-{n}", "calls": 1, "errors": 0} for n in range(8)],
+                 "subagents": [{"type": "executor", "calls": 1, "errors": 0}],
+                 "prescribed": [{"name": "tdd", "status": "loaded"}], "omc": "tdd", "omc_loaded": True, "omitted": 0}
+        full = len(json.dumps(usage, separators=(",", ":")))
+        # Room for the receipt shell plus coverage and prescribed only.
+        floor = {"task": "full", "status": "done", "tool_usage": {"coverage": "native_events",
+                                                                  "prescribed": [{"name": "tdd", "status": "loaded"}]}}
+        packed = runner.compact_receipt({"task": "full", "status": "done", "tool_usage": usage},
+                                        max_bytes=len(json.dumps(floor, separators=(",", ":"))))
+        self.assertGreater(full, len(json.dumps(floor, separators=(",", ":"))))
+        self.assertLessEqual(len(json.dumps(packed, separators=(",", ":")).encode()), len(json.dumps(floor, separators=(",", ":"))))
+        self.assertEqual(packed["tool_usage"]["prescribed"], [{"name": "tdd", "status": "loaded"}])
+        self.assertEqual(packed["tool_usage"]["coverage"], "native_events")
+        self.assertNotIn("subagents", packed["tool_usage"])
+        self.assertNotIn("tools", packed["tool_usage"])
+        self.assertNotIn("skills", packed["tool_usage"])
+        # A receipt without the field is compacted exactly as before.
+        self.assertNotIn("tool_usage", runner.compact_receipt({"task": "legacy", "status": "done"}))
+
+    def test_prescribed_names_never_cost_a_failed_receipt_its_failing_check(self):
+        # On a failed gate the Brain reads the receipt above all to learn which check failed.
+        # Skill names are diagnostic and must never push that check out, however many and however
+        # long they are. Changed files may be shortened under the same pressure; cc_diff has them.
+        def receipt(names, checks):
+            return {"task": "t", "status": "failed", "gate_verdict": "fail", "exit_code": 1, "session_id": "s",
+                    "model": "m", "turns": 3, "cost_usd": 0.01, "duration_s": 1.0, "claude_summary": "x" * 3000,
+                    "criteria": [f"criterion number {i} " + "y" * 180 for i in range(8)],
+                    "verify_results": [{"cmd": f"make check-{i}", "passed": i != 0, "exit_code": 2 if i == 0 else 0,
+                                        "output_tail": "z" * 170} for i in range(checks)],
+                    "files_changed": [f"src/deep/package/module_{i}.py" for i in range(30)],
+                    "flags": [], "auto_fix_used": 0, "diff_lines": {"total": 400, "added": 380, "removed": 20},
+                    "review_summary": "", "resume_cmd": "",
+                    "tool_usage": {"coverage": "native_events", "tools": {}, "skills": [], "subagents": [], "omitted": 0,
+                                   "prescribed": [{"name": name, "status": "not_loaded"} for name in names]}}
+        long8 = [f"plugin-namespace-{i:02d}:" + "k" * 44 for i in range(8)]
+        for checks in (1, 6):
+            with self.subTest(checks=checks):
+                plain = runner.compact_receipt(receipt([], checks))
+                named = runner.compact_receipt(receipt(long8, checks))
+                self.assertEqual(named["verify_results"], plain["verify_results"])
+                self.assertFalse(all(check["passed"] for check in named["verify_results"]))
+                self.assertEqual([item["status"] for item in named["tool_usage"]["prescribed"]], ["not_loaded"] * 8)
+                # The file list gives way, and says so rather than ending silently.
+                self.assertLess(len(named["files_changed"]), len(plain["files_changed"]))
+                self.assertTrue(any(str(path).startswith("+") for path in named["files_changed"]))
+
+    def test_oversized_prescribed_name_cannot_cost_the_receipt(self):
+        # A long token after "Use" once made compact_receipt raise, so a finished
+        # task had no receipt and state.json stayed at "running".
+        prompt = "Use " + "QmFzZTY0" * 340 + " + tdd. Implement the cache. TOOL RIG CREATE"
+        data = self.run_task("oversized", prompt, "--verify", "test -f result.txt")
+        self.assertEqual((data["status"], data["gate_verdict"]), ("done", "pass"))
+        # The oversized member voids its whole list: nothing is reported, and in
+        # particular no truncated prefix of the token becomes a skill that never ran.
+        self.assertEqual(data["tool_usage"]["prescribed"], [])
+        self.assertNotIn("QmFzZTY0", json.dumps(data))
+        self.assertLessEqual((self.runs / "oversized/receipt.json").stat().st_size, 2800)
+        self.assertEqual(self.read("oversized", "state.json")["status"], "done")
+        # The same guarantee holds when the receipt is compacted directly: a name
+        # too long for the budget is clipped, never allowed to raise.
+        packed = runner.compact_receipt({"task": "direct", "tool_usage": {
+            "coverage": "native_events", "prescribed": [{"name": "x" * 6000, "status": "not_loaded"}]}})
+        self.assertLessEqual(len(json.dumps(packed, separators=(",", ":")).encode()), 2800)
+        self.assertEqual(packed["tool_usage"]["prescribed"][0]["status"], "not_loaded")
+
+    def test_omc_load_status_is_reported_and_prompt_text_is_never_read(self):
+        # --omc is a directive of its own; its load status does not depend on the skills field.
+        data = self.run_task("prescribed-omc", "TOOL RIG CREATE", "--omc", "test-driven-development",
+                             "--verify", "test -f result.txt")
+        self.assertEqual((data["tool_usage"]["omc"], data["tool_usage"]["omc_loaded"]), ("test-driven-development", True))
+        (self.cwd / "result.txt").unlink()
+        data = self.run_task("prescribed-omc-miss", "CREATE", "--omc", "/oh-my-claudecode:tdd", "--verify", "test -f result.txt")
+        self.assertEqual((data["tool_usage"]["omc"], data["tool_usage"]["omc_loaded"]), ("oh-my-claudecode:tdd", False))
+        (self.cwd / "result.txt").unlink()
+        # Without --omc the field is absent altogether.
+        data = self.run_task("prescribed-no-omc", "CREATE", "--verify", "test -f result.txt")
+        self.assertNotIn("omc", data["tool_usage"])
+        (self.cwd / "result.txt").unlink()
+        # Nothing in the prompt text is a prescription: not descriptive wording, not a bare list,
+        # not a slash command, even when the executor did load one of those names.
+        for task, prompt in (("prescribed-prose", "请用测试驱动的方式实现。CREATE"),
+                             ("prescribed-bare", "Use superpowers:test-driven-development + karpathy-guidelines. TOOL RIG CREATE"),
+                             ("prescribed-slash", "Use /superpowers:test-driven-development + /karpathy-guidelines. TOOL RIG CREATE")):
+            data = self.run_task(task, prompt, "--verify", "test -f result.txt")
+            self.assertEqual(data["tool_usage"]["prescribed"], [])
+            (self.cwd / "result.txt").unlink()
+
+    def test_prescribed_skills_validates_and_normalises_the_field(self):
+        normalise = runner.prescribed_skills
+        self.assertEqual(normalise(["tdd", "/simplify", "karpathy-guidelines"]), ["tdd", "simplify", "karpathy-guidelines"])
+        # The same skill written twice, bare and namespaced, is reported once.
+        self.assertEqual(normalise(["tdd", "oh-my-claudecode:tdd", "/tdd"]), ["tdd"])
+        self.assertEqual(normalise(None), [])
+        self.assertEqual(normalise([f"skill-{n}" for n in range(12)]), [f"skill-{n}" for n in range(8)])
+        # A leading dash is a mistyped option, never a skill: it would be written into the
+        # executor's prompt as a skill to load and follow.
+        for bad in ("bad name!", "x" * 65, "sk-abcdefghij1234", "", "   ", "/", "a/b", 42, None,
+                    "-p", "--model", "--dangerously-skip-permissions", "-"):
+            with self.subTest(skills=[bad]):
+                with self.assertRaises(ValueError):
+                    normalise([bad])
+
+    def test_the_receipt_view_never_raises_on_a_stored_skill_name(self):
+        # The view runs after the executor has finished, when a lost receipt would lose the whole
+        # run. A name that no longer validates is left out and counted, never allowed to raise.
+        usage = {"tools": {}, "skills": [{"name": "tdd", "calls": 1, "errors": 0}], "subagents": [], "omitted": 0}
+        view = runner.tool_usage_view(usage, skills=["tdd", "bad name!", "-p", None])
+        self.assertEqual(view["prescribed"], [{"name": "tdd", "status": "loaded"}])
+        self.assertEqual(view["omitted"], 3)
+        # A value of the wrong shape altogether is treated as naming nothing.
+        for broken in ("tdd", {"name": "tdd"}, 42):
+            with self.subTest(skills=broken):
+                self.assertEqual(runner.tool_usage_view(usage, skills=broken)["prescribed"], [])
+
+    def test_tool_usage_counts_tool_errors(self):
+        data = self.run_task("rig-error", "LOOP", rc=126)
+        self.assertEqual(data["tool_usage"]["tools"]["Bash"], {"calls": 5, "errors": 5})
+
     def test_thrash_terminates_run_without_auto_repair(self):
         data = self.run_task("loop", "LOOP", rc=126)
         self.assertEqual((data["status"], data["gate_verdict"], data["auto_fix_used"]), ("thrashing", "escalate", 0))
@@ -489,6 +936,18 @@ class Checks(unittest.TestCase):
         self.assertEqual(review["argv"], ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"])
         for part in ("AC-1", "Deliver result.txt", "test -f result.txt", "+ready"):
             self.assertIn(part, review["prompt"])
+
+    def test_artifact_drift_after_review_invalidates_the_published_checks(self):
+        self.env["MOCK_REVIEW_WRITES"] = "1"
+        data = self.run_task("review-drift", "CREATE", "--auto-review", "--review-threshold", "0",
+                             "--verify", "test -f result.txt", rc=1)
+        self.assertEqual((data["status"], data["gate_verdict"], data["review_summary"]), ("failed", "escalate", ""))
+        self.assertEqual(data["verify_results"], [])
+        self.assertEqual(len(self.seen()), 2)
+        self.assertIn("DELIVERY_EVIDENCE_STALE", codes(data))
+        diff = json.loads(self.cli("task-diff", "--runs-root", str(self.runs), "review-drift").stdout)
+        self.assertIn("Unverified", diff["git_diff_stat"])
+        self.assertIn("review-output.txt", diff["git_diff"])
 
     def test_detach_quiet_stream_and_bounded_redacted_receipt(self):
         opts = ("--detach", "--mode", "auto", "--new", "--resume=old", "--worktree=topic", "--omc", "tdd", "--agent", "fixture",
@@ -559,6 +1018,36 @@ class Checks(unittest.TestCase):
         self.env["MOCK_WORKTREE"] = str(committed_tree)
         committed = self.run_task("committed", "FIXTURE_WORKTREE CREATE COMMIT", "--worktree=committed", "--auto-fix-max=0")
         self.assertEqual((committed["gate_verdict"], committed["files_changed"]), ("pass", ["result.txt"]))
+
+    def test_tool_usage_survives_a_failed_worktree_baseline(self):
+        # The attempt ran and its tools were observed. When the isolated checkout cannot be
+        # identified afterwards, the run fails, but the receipt still reports what was called.
+        self.git("init", "-q")
+        (self.cwd / "base.txt").write_text("base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        args = runner.build_parser().parse_args([
+            "run", "--task", "worktree-baseline", "--cwd", str(self.cwd), "--runs-root", str(self.runs),
+            "--no-ui", "--quiet-stream", "--worktree=fixture", "--verify", "test -f result.txt", "CREATE",
+        ])
+
+        def ran_in_a_worktree(command, prompt, cwd, monitor, *params):
+            monitor.observe_tool_use("Skill", {"skill": "superpowers:test-driven-development"}, "rig-skill")
+            monitor.reported_cwd = str(self.cwd / ".claude/worktrees/fixture")
+            return 0, "ok"
+
+        out = io.StringIO()
+        # attempt_run looks the helper up in its own module, not on the facade.
+        lifecycle = sys.modules["cc_runner.lifecycle"]
+        with patch.dict(os.environ, self.env), patch.object(runner, "run_once", ran_in_a_worktree), \
+                patch.object(lifecycle, "linked_worktree", side_effect=OSError("worktree list unreadable")), \
+                redirect_stdout(out):
+            self.assertEqual(runner.cmd_run(args), 1)
+        data = json.loads(out.getvalue())
+        self.assertEqual(data["status"], "failed")
+        self.assertEqual(data["tool_usage"]["coverage"], "native_events")
+        self.assertEqual(data["tool_usage"]["skills"],
+                         [{"name": "superpowers:test-driven-development", "calls": 1, "errors": 0}])
 
     def test_stop_interrupts_verification_before_it_can_write(self):
         command = "touch verify-started; while [ ! -f verify-release ]; do sleep 0.05; done; touch verify-finished"
@@ -914,6 +1403,9 @@ export class SidecarApp {
         bridge.parent.mkdir(parents=True)
         bridge.write_bytes(RUNNER.read_bytes())
         bridge.chmod(0o700)
+        # The facade re-exports cc_runner, so the copied fixture needs the package beside it.
+        shutil.copytree(ROOT / "skills/cc-delegate/scripts/cc_runner", bridge.parent / "cc_runner",
+                        ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
         env = dict(self.env, CC_DELEGATE_SIDECAR_TEST="0" if register_routes else "1")
         prefix = f"""
 import assert from 'node:assert/strict';
@@ -934,6 +1426,9 @@ const runsRoot = {json.dumps(str(self.runs))};
             "review_summary": "CONCERNS: check extra file", "review_recommended": False,
             "human_intervened": True, "human_interventions": [{"ts": 1, "mode": "followup", "prompt": "Review again"}],
             "claude_summary": "receipt only",
+            "tool_usage": {"coverage": "native_events", "tools": {"Read": {"calls": 2, "errors": 0}},
+                           "skills": [{"name": "tdd", "calls": 1, "errors": 0}], "subagents": [],
+                           "prescribed": [{"name": "tdd", "status": "loaded"}], "omitted": 0},
         }
         for task, status, updated in (("done", "stopped", 2), ("legacy", "done", 1)):
             folder = self.runs / task
@@ -956,7 +1451,7 @@ const [done, legacy] = monitor.listRuns(runsRoot);
 assert.deepEqual(done, {{task:'done', status:'stopped', updated_at:2, gate_verdict:expected.gate_verdict,
   flags:expected.flags, verify_results:[...expected.verify_results, {{cmd:'false', exit_code:1, passed:false}}], auto_fix_used:1,
   diff_lines:expected.diff_lines, review_summary:expected.review_summary, review_recommended:false,
-  human_intervened:true, human_interventions:expected.human_interventions}});
+  human_intervened:true, human_interventions:expected.human_interventions, tool_usage:expected.tool_usage}});
 assert.deepEqual(legacy, {{task:'legacy', status:'done', updated_at:1}});
 assert.equal(routes.size, 0);
 """)
@@ -1090,18 +1585,61 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
         self.assertNotIn("<", skill_text)
         self.assertNotIn(">", skill_text)
         self.assertLessEqual(len(skill_text.splitlines()), 100)
-        for required in ("cc_start", "cc_receipt", "cc_diff", "--model", "--effort", "## Examples", "## Troubleshooting",
-                         "claude-agent steer", "human_interventions", "references/orchestration-guide.md"):
+        for required in ("cc_start", "cc_receipt", "cc_diff", "cc_rework", "--model", "--effort", "## Examples",
+                         "## Troubleshooting", "claude-agent steer", "human_interventions",
+                         "references/orchestration-guide.md"):
             self.assertIn(required, body)
         self.assertNotIn("claude-view", body)
         ref_doc = (ROOT / "skills/cc-delegate/references/orchestration-guide.md").read_text(encoding="utf-8")
         self.assertIn("Context Packet", ref_doc)
         self.assertIn("CLAUDE.md", ref_doc)
+        self.assertIn("cc_rework", ref_doc)
+        self.assertIn("[Brain Review]", ref_doc)  # the guide explains the prefix the executor will see
+        self.assertIn("steer", ref_doc)  # the guide must still name the human channel
+        # Skills are named through the skills field. No document may still teach a prompt spelling.
+        docs = {"SKILL.md": skill_text, "orchestration-guide.md": ref_doc,
+                "collaboration-guide.md": (ROOT / "skills/cc-delegate/references/collaboration-guide.md").read_text(encoding="utf-8"),
+                "collaboration-preview.md": (ROOT / "docs/collaboration-preview.md").read_text(encoding="utf-8")}
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for name, text in {**docs, "README.md": readme}.items():
+            with self.subTest(doc=name):
+                self.assertNotRegex(text, r"(?i)slash command")
+                self.assertNotRegex(text, r"Use /tdd")
+        # A plain resume resets every contract field; only a steering continuation inherits them.
+        # The guide must not promise that a resume keeps the skills.
+        self.assertNotRegex(docs["orchestration-guide.md"], r"(?i)a resume[^.]*keeps")
+        for name, text in docs.items():
+            with self.subTest(doc=name):
+                self.assertIn('"skills"', text)
+        self.assertIn("--skills", readme)
+        # Every skill an example names is a name the field accepts.
+        for name, text in docs.items():
+            for block in re.findall(r'"skills": \[([^\]]*)\]', text):
+                for value in re.findall(r'"([^"]*)"', block):
+                    with self.subTest(doc=name, skill=value):
+                        self.assertTrue(sys.modules["cc_runner.monitor"].reportable_name(value))
         hook_source = HOOK.read_text(encoding="utf-8")
         self.assertIn("v3.1.0", hook_source)
         rules = (ROOT / "rules/AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("human_interventions", rules)
+        self.assertIn("cc_rework", rules)
         self.assertLessEqual(len(rules.splitlines()), 12)
+
+    def test_module_budgets_and_the_facade_surface(self):
+        # CLAUDE.md sets a line budget per module and requires the facade to keep exporting the
+        # public symbols. Nothing else in the suite pins either, so a change can break them silently.
+        package = ROOT / "skills/cc-delegate/scripts"
+        for path in sorted((package / "cc_runner").glob("*.py")):
+            with self.subTest(module=path.name):
+                self.assertLessEqual(len(path.read_text(encoding="utf-8").splitlines()), 500)
+        self.assertLessEqual(len((package / "claude-agent").read_text(encoding="utf-8").splitlines()), 250)
+        self.assertLessEqual(len(MCP.read_text(encoding="utf-8").splitlines()), 450)
+        for name in ("StreamMonitor", "build_prompt", "criteria_checklist", "prescribed_skills", "tool_usage_view",
+                     "run_once", "cmd_run", "subprocess", "StopConflict", "steer_task", "cmd_steer", "cmd_tail", "stop_task"):
+            with self.subTest(symbol=name):
+                self.assertTrue(hasattr(runner, name))
+        # The suite reads the validator through the module that owns it.
+        self.assertTrue(callable(sys.modules["cc_runner.monitor"].reportable_name))
 
     def test_watchdog_idle_liveness_ignores_persistent_child_processes(self):
         # Persistent MCP/LSP children must not prove liveness while waiting on the LLM.
@@ -1135,6 +1673,402 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
             jsonl.unlink()
             self.assertFalse(probe(999999999, str(self.cwd), "mock-session", in_flight=True)[0])
 
+    def test_rework_requires_the_reviewed_receipt_id(self):
+        self.run_task("rw-needs-id", "CREATE", "--verify", "true")
+        folder = self.runs / "rw-needs-id"
+        before = {key: (folder / key).read_bytes() for key in ("state.json", "receipt.json")}
+        reply = self.cli("rework", "rw-needs-id", "feedback without an ID")
+        self.assertEqual((reply.returncode, json.loads(reply.stdout).get("http_status")), (1, 400), reply.stdout)
+        self.assertIn("receipt_id", reply.stdout)
+        for key, expected in before.items():
+            self.assertEqual((folder / key).read_bytes(), expected)
+        self.assertFalse((folder / "reworks.json").exists())
+        self.assertEqual(len(self.seen()), 1)
+
+    def test_rework_resumes_the_session_with_brain_feedback_and_the_same_contract(self):
+        first = self.run_task("rw", "CREATE", "--skills", "tdd", "--criteria", "keep me", "--verify", "true")
+        before = (self.runs / "rw" / "contract.json").read_bytes()
+        self.assertRegex(first["receipt_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(self.read("rw", "state.json")["receipt_id"], first["receipt_id"])
+        reply = self.cli("rework", "rw", "--receipt-id", first["receipt_id"], "The cache is never evicted; add the LRU test first.")
+        self.assertEqual(reply.returncode, 0, reply.stderr or reply.stdout)
+        self.assertEqual(json.loads(reply.stdout)["round"], 1)
+        receipt = self.wait_receipt("rw")
+        self.assertEqual(receipt["session_id"], first["session_id"])
+        self.assertNotEqual(receipt["receipt_id"], first["receipt_id"])
+        self.assertIs(receipt["brain_reworked"], True)
+        self.assertEqual(receipt["brain_reworks"][0]["round"], 1)
+        self.assertIn("LRU test", receipt["brain_reworks"][0]["prompt"])
+        resumed = next(call for call in self.seen() if "--resume" in call["argv"])
+        # build_prompt puts its own mode and contract text first; the feedback is the last part.
+        self.assertIn("[Brain Review]\nThe cache is never evicted", resumed["prompt"])
+        self.assertNotIn("[Human Intervention]", resumed["prompt"])
+        self.assertEqual((self.runs / "rw" / "contract.json").read_bytes(), before)
+        self.assertEqual(receipt["tool_usage"]["prescribed"], [{"name": "tdd", "status": "not_loaded"}])
+        # The human channel is untouched.
+        self.assertIs(receipt["human_intervened"], False)
+        self.assertEqual(receipt["human_interventions"], [])
+        self.assertFalse((self.runs / "rw" / "interventions.json").exists())
+
+    def test_rework_refuses_what_it_must_and_leaves_no_trace(self):
+        candidate = ("--receipt-id", "a" * 32)
+        # No receipt yet: the Brain has not read a result.
+        self.write_run("rw-noreceipt", status="done", session_id="mock-session")
+        reply = self.cli("rework", *candidate, "rw-noreceipt", "not good enough")
+        self.assertEqual((reply.returncode, json.loads(reply.stdout)["http_status"]), (1, 409))
+        # Running. The test process lends its own pid, so the task looks owned by a live runner.
+        self.write_run("rw-running", status="running", session_id="mock-session", runner_pid=os.getpid())
+        (self.runs / "rw-running" / "receipt.json").write_text("{}")
+        reply = self.cli("rework", *candidate, "rw-running", "not good enough")
+        self.assertEqual(json.loads(reply.stdout)["http_status"], 409)
+        # Collaboration tasks are answered, not reworked.
+        self.write_run("rw-collab", status="done", session_id="mock-session")
+        (self.runs / "rw-collab" / "collaboration.json").write_text("{}")
+        (self.runs / "rw-collab" / "receipt.json").write_text("{}")
+        reply = self.cli("rework", *candidate, "rw-collab", "not good enough")
+        self.assertEqual(json.loads(reply.stdout)["http_status"], 409)
+        # A receipt but no usable session.
+        self.write_run("rw-nosid", status="done")
+        (self.runs / "rw-nosid" / "receipt.json").write_text("{}")
+        reply = self.cli("rework", *candidate, "rw-nosid", "not good enough")
+        self.assertEqual(json.loads(reply.stdout)["http_status"], 400)
+        first = self.run_task("rw-limits", "CREATE", "--verify", "true")
+        for bad_id in ("", "a" * 31, "../bad", "a" * 32 + "\n"):
+            with self.subTest(receipt_id=bad_id):
+                reply = self.cli("rework", "--receipt-id", bad_id, "rw-limits", "again")
+                self.assertEqual(json.loads(reply.stdout)["http_status"], 400)
+                self.assertIn("receipt_id", reply.stdout)
+        reviewed = ("--receipt-id", first["receipt_id"])
+        for limit in ("0", "-1", "x"):
+            with self.subTest(limit=limit):
+                reply = self.cli("rework", *reviewed, "--max-rounds", limit, "rw-limits", "again")
+                self.assertEqual(json.loads(reply.stdout)["http_status"], 400)
+        for prompt in ("", "   ", "x" * 8001):
+            with self.subTest(prompt=prompt):
+                reply = self.cli("rework", *reviewed, "--", "rw-limits", prompt)
+                self.assertEqual(json.loads(reply.stdout)["http_status"], 400)
+        for task in ("rw-noreceipt", "rw-running", "rw-collab", "rw-nosid", "rw-limits"):
+            self.assertFalse((self.runs / task / "reworks.json").exists(), task)
+        # rw-limits already ran once, so count resumed sessions instead of asserting no call at all.
+        self.assertEqual(sum("--resume" in call["argv"] for call in self.seen()), 0)
+
+    def test_rework_stops_at_the_round_limit(self):
+        receipt = self.run_task("rw-cap", "CREATE", "--verify", "true")
+        for round_number in (1, 2, 3):
+            reply = self.cli("rework", "rw-cap", "--receipt-id", receipt["receipt_id"], f"round {round_number}")
+            self.assertEqual(json.loads(reply.stdout)["round"], round_number, reply.stdout)
+            receipt = self.wait_receipt("rw-cap")
+        reply = self.cli("rework", "rw-cap", "--receipt-id", receipt["receipt_id"], "once more")
+        body = json.loads(reply.stdout)
+        self.assertEqual((reply.returncode, body["http_status"]), (1, 409))
+        self.assertIn("rework limit reached", body["error"])
+        self.assertEqual((body["max_rounds"], body["rework_count"]), (3, 3))
+        # A higher limit is the caller's decision, and is refused only by the new limit.
+        reply = self.cli("rework", "--max-rounds", "4", "rw-cap", "--receipt-id", receipt["receipt_id"], "one more")
+        self.assertEqual(json.loads(reply.stdout)["round"], 4)
+        self.wait_receipt("rw-cap")
+        self.assertEqual(len(self.read("rw-cap", "reworks.json")), 4)
+
+    def test_rework_feedback_is_redacted_on_every_surface(self):
+        first = self.run_task("rw-secret", "CREATE", "--verify", "true")
+        reply = self.cli("rework", "rw-secret", "--receipt-id", first["receipt_id"], f"the token {SECRET} leaked into the log")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.wait_receipt("rw-secret")
+        stored = (self.runs / "rw-secret" / "reworks.json").read_text()
+        self.assertNotIn(SECRET, stored + reply.stdout)
+        self.assertNotIn(SECRET, (self.runs / "rw-secret" / "receipt.json").read_text())
+        self.assertNotIn(SECRET, (self.runs / "rw-secret" / "state.json").read_text())
+        self.assertIn("[REDACTED]", stored)
+        resumed = next(call for call in self.seen() if "--resume" in call["argv"])
+        self.assertIn("[Brain Review]\nthe token [REDACTED]", resumed["prompt"])
+        self.assertNotIn(SECRET, resumed["prompt"])
+
+    def test_rework_keeps_original_scope_evidence_until_the_change_is_restored(self):
+        self.git("init", "-q")
+        (self.cwd / "result.txt").write_text("original\n")
+        self.git("add", "result.txt")
+        self.git("commit", "-qm", "baseline")
+        receipt = self.run_task("rw-scope", "CREATE", "--verify", "true", "--scope", "allowed.txt")
+        self.assertIn("OUT_OF_SCOPE", codes(receipt))
+        for note, expect_outside in (("WRITE_SCOPED", True), ("WRITE_SCOPED RESTORE_ORIGINAL", False)):
+            self.assertEqual(self.cli("rework", "rw-scope", "--receipt-id", receipt["receipt_id"], note).returncode, 0)
+            receipt = self.wait_receipt("rw-scope")
+            self.assertEqual("OUT_OF_SCOPE" in codes(receipt), expect_outside)
+            self.assertEqual("result.txt" in receipt["files_changed"], expect_outside)
+            patch_text = (self.runs / "rw-scope" / "diff.patch").read_text()
+            self.assertEqual("b/result.txt" in patch_text, expect_outside)
+
+    def test_rework_on_original_clean_baseline_does_not_allow_previous_staged_divergence(self):
+        self.git("init", "-q")
+        result = self.cwd / "result.txt"
+        result.write_text("original\n")
+        self.git("add", "result.txt")
+        self.git("commit", "-qm", "baseline")
+        first = self.run_task("rw-stage", "CREATE", "--verify", "true")
+        self.git("add", "result.txt")
+        result.write_text("different from staged\n")
+        self.assertEqual(self.cli("rework", "rw-stage", "--receipt-id", first["receipt_id"], "WRITE_SCOPED").returncode, 0)
+        receipt = self.wait_receipt("rw-stage")
+        self.assertEqual((receipt["status"], receipt["gate_verdict"]), ("failed", "escalate"))
+        self.assertIn("UNVERIFIED_STAGED_CONTENT", codes(receipt))
+        self.assertEqual(receipt["verify_results"], [])
+        self.assertEqual(self.git("show", ":result.txt"), "ready")
+
+    def test_rework_exports_an_empty_cumulative_diff_when_the_original_change_is_reverted(self):
+        self.git("init", "-q")
+        (self.cwd / "result.txt").write_text("original\n")
+        self.git("add", "result.txt")
+        self.git("commit", "-qm", "baseline")
+        first = self.run_task("rw-revert", "CREATE COMMIT", "--verify", "true", "--auto-fix-max", "0")
+        self.assertEqual(self.cli("rework", "rw-revert", "--receipt-id", first["receipt_id"], "RESTORE_ALL").returncode, 0)
+        receipt = self.wait_receipt("rw-revert")
+        self.assertEqual(receipt["files_changed"], [])
+        patch = json.loads(self.cli("task-diff", "--runs-root", str(self.runs), "rw-revert").stdout)
+        self.assertEqual((patch["git_diff"], patch["git_diff_stat"]), ("", ""))
+
+    def test_rework_discloses_unavailable_cumulative_baseline(self):
+        # Without a clean Git starting point, check the new round and retain outstanding findings.
+        first = self.run_task("rw-no-base", "CREATE", "--verify", "true", "--scope", "allowed.txt")
+        self.assertIn("OUT_OF_SCOPE", codes(first))
+        self.assertEqual(self.cli("rework", "rw-no-base", "--receipt-id", first["receipt_id"], "WRITE_SCOPED").returncode, 0)
+        receipt = self.wait_receipt("rw-no-base")
+        self.assertEqual(receipt["gate_verdict"], "warn")
+        self.assertEqual(codes(receipt), {"REWORK_BASELINE_UNAVAILABLE": "warn", "OUT_OF_SCOPE": "warn"})
+        self.assertTrue(receipt["verify_results"][0]["passed"])
+
+    def test_rework_rejects_an_id_after_the_task_publishes_a_new_receipt(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                task = "rw-reused-slug" if replace else "rw-old-round"
+                (self.cwd / "result.txt").write_text("before this task\n")
+                first = self.run_task(task, "CREATE", "--verify", "true")
+                argv = ("rework", "--receipt-id", first["receipt_id"], "--", task)
+                if replace:
+                    latest = self.run_task(task, "CREATE BIG", "--verify", "true")
+                else:
+                    self.assertEqual(self.cli(*argv, "first round").returncode, 0)
+                    latest = self.wait_receipt(task)
+                    self.assertEqual(latest["session_id"], first["session_id"])
+                self.assertNotEqual(latest["receipt_id"], first["receipt_id"])
+                folder = self.runs / task
+                before = {file.name: file.read_bytes() for file in folder.iterdir() if file.is_file()}
+                calls = len(self.seen())
+                reply = self.cli(*argv, "old feedback")
+                self.assertEqual((reply.returncode, json.loads(reply.stdout)["http_status"]), (1, 409))
+                self.assertIn("review", reply.stdout)
+                self.assertNotIn(latest["receipt_id"], reply.stdout)
+                self.assertEqual({file.name: file.read_bytes() for file in folder.iterdir() if file.is_file()}, before)
+                self.assertEqual(len(self.seen()), calls)
+
+    def test_concurrent_reworks_cannot_both_spend_the_same_receipt(self):
+        task = "rw-concurrent"
+        receipt = self.run_task(task, "CREATE", "--verify", "true")
+        argv = [sys.executable, "-B", str(RUNNER), "rework", "--receipt-id", receipt["receipt_id"], "--", task]
+        with subprocess.Popen([*argv, "SLOW CREATE BIG first"], cwd=self.cwd, env=self.env,
+                              stdout=subprocess.PIPE, text=True) as first, \
+                subprocess.Popen([*argv, "SLOW CREATE BIG second"], cwd=self.cwd, env=self.env,
+                                 stdout=subprocess.PIPE, text=True) as second:
+            replies = [json.loads(proc.communicate(timeout=15)[0]) for proc in (first, second)]
+        new = self.wait_receipt(task)
+        self.assertEqual(sorted((first.returncode, second.returncode)), [0, 1], replies)
+        self.assertEqual({reply.get("http_status") for reply in replies}, {None, 409})
+        self.assertNotEqual(new["receipt_id"], receipt["receipt_id"])
+        self.assertEqual(len(self.read(task, "reworks.json")), 1)
+        self.assertEqual(len(self.seen()), 2)
+
+    def test_rework_requires_the_current_finished_receipt(self):
+        lifecycle = sys.modules["cc_runner.lifecycle"]
+        first = self.run_task("rw-evidence", "CREATE", "--verify", "true")
+        folder = self.runs / "rw-evidence"
+        for raw in ("{}", "not json", json.dumps({**first, "session_id": "old-session"}),
+                    json.dumps({**first, "started_at": 1.0}),
+                    json.dumps({key: value for key, value in first.items() if key != "receipt_id"})):
+            with self.subTest(receipt=raw[:40]):
+                (folder / "receipt.json").write_text(raw)
+                with patch.object(lifecycle.subprocess, "Popen", side_effect=OSError("Unexpected fixture launch")) as launch:
+                    result = runner.rework_task("rw-evidence", "feedback", receipt_id=first["receipt_id"], runs_root=self.runs)
+                launch.assert_not_called()
+                self.assertEqual(result.get("http_status"), 409, result)
+                self.assertEqual((folder / "receipt.json").read_text(), raw)
+                self.assertFalse((folder / "reworks.json").exists())
+        # A timestamped legacy receipt remains readable, but cannot be used for feedback.
+        legacy = json.loads(raw)
+        self.assertNotIn("receipt_id", json.loads(self.cli("receipt", "rw-evidence").stdout))
+        state = self.read("rw-evidence", "state.json")
+        del state["receipt_id"]
+        (folder / "state.json").write_text(json.dumps(state))
+        reply = self.cli("rework", "--receipt-id", first["receipt_id"], "rw-evidence", "feedback")
+        self.assertEqual((reply.returncode, json.loads(reply.stdout)["http_status"]), (1, 409))
+        self.assertEqual(self.read("rw-evidence", "receipt.json"), legacy)
+        self.assertEqual(self.read("rw-evidence", "state.json"), state)
+        self.assertFalse((folder / "reworks.json").exists())
+        self.assertEqual(len(self.seen()), 1)
+
+    def test_failed_rework_reservation_restores_receipt_and_drops_staged_prompt(self):
+        first = self.run_task("rw-rollback", "CREATE", "--verify", "true")
+        folder = self.runs / "rw-rollback"
+        before = (folder / "receipt.json").read_bytes()
+        lifecycle = sys.modules["cc_runner.lifecycle"]
+        with patch.object(lifecycle, "write_state", side_effect=OSError("fixture write failed")), \
+                patch.object(lifecycle.subprocess, "Popen") as launch:
+            result = runner.rework_task("rw-rollback", "feedback", receipt_id=first["receipt_id"], runs_root=self.runs)
+        self.assertEqual(result.get("http_status"), 500, result)
+        self.assertTrue((folder / "receipt.json").exists())
+        self.assertEqual((folder / "receipt.json").read_bytes(), before)
+        self.assertFalse((folder / "prompt.txt").exists())
+        self.assertFalse((folder / "reworks.json").exists())
+        launch.return_value.kill.assert_called_once()
+        launch.return_value.wait.assert_called_once()
+
+    def test_rework_refuses_a_human_read_only_followup(self):
+        self.run_task("rw-explanation", "CREATE", "--verify", "true")
+        response = self.cli("steer", "rw-explanation", "--read-only", "explain the result")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        receipt = self.wait_receipt("rw-explanation")
+        reply = self.cli("rework", "rw-explanation", "--receipt-id", receipt["receipt_id"], "revise the code")
+        body = json.loads(reply.stdout)
+        self.assertEqual((reply.returncode, body.get("http_status")), (1, 409), body)
+        self.assertIn("read-only", body["error"])
+        self.assertFalse((self.runs / "rw-explanation" / "reworks.json").exists())
+
+    def test_rework_rejects_inconsistent_history_without_spending_a_round(self):
+        first = self.run_task("rw-corrupt", "CREATE", "--verify", "true")
+        folder = self.runs / "rw-corrupt"
+        record = {"id": "r1", "ts": 1, "mode": "rework", "round": 1, "session_id": "mock-session", "prompt": "note"}
+        lifecycle = sys.modules["cc_runner.lifecycle"]
+        for bad in ([{**record, "round": 2}], [{**record, "id": ""}], [{**record, "session_id": None}],
+                    [record, {**record, "round": 2}]):
+            with self.subTest(history=bad):
+                raw = json.dumps(bad)
+                (folder / "reworks.json").write_text(raw)
+                with patch.object(lifecycle.subprocess, "Popen", side_effect=OSError("Unexpected fixture launch")) as launch:
+                    result = runner.rework_task("rw-corrupt", "feedback", receipt_id=first["receipt_id"], runs_root=self.runs)
+                launch.assert_not_called()
+                self.assertEqual(result.get("http_status"), 409, result)
+                self.assertEqual((folder / "reworks.json").read_text(), raw)
+
+    def test_detached_reservation_merges_the_callers_extra_fields(self):
+        self.git("init", "-q")
+        args = runner.build_parser().parse_args(["run", "--task", "reserve", "--cwd", str(self.cwd), "--mode", "review", "x"])
+        run_dir = str(self.runs / "reserve")
+        os.makedirs(run_dir, mode=0o700)
+        # No executor may start from this probe: the reservation is what is under test.
+        with patch.dict(os.environ, self.env), patch.object(runner.subprocess, "Popen") as launch:
+            launch.return_value.pid = 99999999
+            with runner.run_lock(run_dir):
+                runner.reserve_detached_run(args, str(self.cwd), "reserve", run_dir, "hello", {},
+                                            {"brain_reworked": True, "brain_reworks": [{"ts": 1, "round": 1, "prompt": "p"}]})
+        state = self.read("reserve", "state.json")
+        self.assertEqual((state["brain_reworked"], state["brain_reworks"][0]["round"]), (True, 1))
+        self.assertNotIn("human_intervened", state)
+        self.assertEqual(launch.call_count, 1)
+
+    def test_rework_records_are_read_clipped_and_never_confused_with_interventions(self):
+        folder = self.write_run("rework-io", status="done")
+        rows = [{"id": f"r{n}", "ts": 100 + n, "mode": "rework", "prompt": f"fix {n} " + "x" * 300,
+                 "session_id": "mock-session", "round": n} for n in range(1, 8)]
+        (folder / "reworks.json").write_text(json.dumps(rows))
+        loaded = runner.load_reworks(str(folder))
+        self.assertEqual([row["round"] for row in loaded], list(range(1, 8)))
+        fields = runner.rework_fields(loaded)
+        self.assertIs(fields["brain_reworked"], True)
+        self.assertEqual([row["round"] for row in fields["brain_reworks"]], [3, 4, 5, 6, 7])
+        self.assertTrue(all(len(row["prompt"]) == 240 for row in fields["brain_reworks"]))
+        self.assertEqual(set(fields["brain_reworks"][0]), {"ts", "round", "prompt"})
+        # A file that is not a list, or rows that are not rework records, is no history at all.
+        for broken in ('{"prompt": "x"}', '[{"prompt": "x", "mode": "followup"}]', '[1, null]', 'not json'):
+            (folder / "reworks.json").write_text(broken)
+            with self.subTest(stored=broken):
+                self.assertEqual(runner.load_reworks(str(folder)), [])
+                self.assertEqual(runner.rework_fields([]), {"brain_reworked": False, "brain_reworks": []})
+        # The two histories never read each other's file.
+        (folder / "reworks.json").write_text(json.dumps(rows))
+        self.assertEqual(runner.load_interventions(str(folder)), [])
+        (folder / "interventions.json").write_text(json.dumps(
+            [{"id": "i1", "ts": 1, "mode": "followup", "prompt": "human", "session_id": "mock-session"}]))
+        self.assertEqual(len(runner.load_reworks(str(folder))), 7)
+        self.assertEqual(runner.BRAIN_REVIEW, "[Brain Review]")
+
+    def test_rework_history_reaches_state_receipt_status_and_the_dashboard_api(self):
+        receipt = self.run_task("rw-surfaces", "CREATE", "--verify", "true")
+        for note in ("first note", "second note"):
+            reply = self.cli("rework", "rw-surfaces", "--receipt-id", receipt["receipt_id"], note)
+            self.assertEqual(reply.returncode, 0, reply.stdout or reply.stderr)
+            receipt = self.wait_receipt("rw-surfaces")
+        self.assertIs(receipt["brain_reworked"], True)
+        self.assertEqual([row["prompt"] for row in receipt["brain_reworks"]], ["first note", "second note"])
+        state = self.read("rw-surfaces", "state.json")
+        self.assertEqual((state["rework_count"], state["brain_reworked"]), (2, True))
+        self.assertEqual([row["round"] for row in state["brain_reworks"]], [1, 2])
+        # cc_status and /api/runs both read state.json through load_all_runs. It reads the runs
+        # root from its own module, so the patch must land there; patching the facade does nothing.
+        with patch.object(sys.modules["cc_runner.control"], "RUNS_ROOT", str(self.runs)):
+            listed = runner.load_all_runs()
+        self.assertEqual([(run["rework_count"], run["brain_reworked"]) for run in listed], [(2, True)])
+        ui_port = free_port()
+        with subprocess.Popen([sys.executable, RUNNER, "ui", "--port", str(ui_port), "--no-open"],
+                              env=self.env, stdout=subprocess.PIPE, text=True) as proc:
+            def request(path):
+                conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=12)
+                try:
+                    conn.request("GET", path)
+                    with conn.getresponse() as resp:
+                        return resp.status, resp.read()
+                finally:
+                    conn.close()
+            try:
+                # The server needs a moment to bind; the existing endpoint test waits the same way.
+                for _ in range(80):
+                    try:
+                        rc, body = request("/api/runs")
+                        break
+                    except ConnectionRefusedError:
+                        time.sleep(0.03)
+                self.assertEqual(rc, 200)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+        self.assertEqual([(run["rework_count"], run["brain_reworked"]) for run in json.loads(body)], [(2, True)])
+
+    def test_rework_notes_never_cost_a_failed_receipt_its_failing_check(self):
+        packed = runner.compact_receipt({"task": "full", "status": "failed", "gate_verdict": "fail",
+            "verify_results": [{"cmd": "make test", "passed": False, "exit_code": 2, "output_tail": "z" * 170}],
+            "claude_summary": "x" * 3000, "brain_reworked": True,
+            "brain_reworks": [{"ts": n, "round": n, "prompt": "p" * 240} for n in range(5)]}, max_bytes=900)
+        self.assertTrue(packed["verify_results"] and not packed["verify_results"][0]["passed"])
+        self.assertIs(packed["brain_reworked"], True)
+        self.assertTrue(all(len(row["prompt"]) < 240 for row in packed["brain_reworks"]))
+        self.assertLessEqual(len(runner.compact_json(packed).encode()), 900)
+
+    def test_rework_compaction_keeps_a_useful_failing_check_before_notes_and_metadata(self):
+        failure = {"cmd": "make test", "passed": False, "exit_code": 2, "output_tail": "Assertion failed at fixture line 42"}
+        receipt_id = "0123456789abcdef" * 2
+        for budget, extra in ((2800, {}), (900, {"resume_cmd": "claude --resume " + "s" * 960})):
+            with self.subTest(budget=budget):
+                packed = runner.compact_receipt({"task": "full", "status": "failed", "gate_verdict": "fail",
+                    "receipt_id": receipt_id, "verify_results": [failure], "brain_reworked": True, **extra,
+                    "brain_reworks": [{"ts": n, "round": n, "prompt": "🌍" * 240} for n in range(1, 4)]}, max_bytes=budget)
+                self.assertEqual(packed["verify_results"][0], failure)
+                self.assertEqual(packed["receipt_id"], receipt_id)
+                self.assertLessEqual(len(runner.compact_json(packed).encode()), budget)
+
+    def test_steer_inherits_the_skills_field(self):
+        # The guide promises that a steering continuation keeps the skills. A plain resume does
+        # not; that half is stated in the guide and is not pinned here.
+        self.run_task("skills-steer", "CREATE", "--skills", "tdd", "--criteria", "keep me")
+
+        def first_prompt_of_resumed_run():
+            # The first call that resumes the session is the steering turn itself; later calls
+            # may be automatic repair rounds with their own prompt.
+            return next(call["prompt"] for call in self.seen() if "--resume" in call["argv"])
+
+        response = self.cli("steer", "skills-steer", "please continue")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        receipt = self.wait_receipt("skills-steer")
+        self.assertEqual(receipt["tool_usage"]["prescribed"], [{"name": "tdd", "status": "not_loaded"}])
+        self.assertIn("/tdd", first_prompt_of_resumed_run())
+        self.assertEqual(self.read("skills-steer", "contract.json")["contract_skills"], ["tdd"])
+
     def test_steer_preserves_dont_ask_and_allowed_tools(self):
         data = self.run_task("perms", "CREATE", "--dont-ask", "--allowed-tools", "Read,Bash(git status:*)",
                              "--scope", "result.txt")
@@ -1163,6 +2097,221 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
         plain_argv = self.seen()[-1]["argv"]
         self.assertNotIn("--allowedTools", plain_argv)
         self.assertNotEqual(plain_argv[plain_argv.index("--permission-mode") + 1], "dontAsk")
+
+    def test_steer_read_only_skips_code_gate_and_verification(self):
+        steer = lambda task, prompt, **kw: runner.steer_task(task, prompt, runs_root=self.runs, **kw)
+        for bad in ("yes", 1, None):
+            with self.subTest(read_only=bad):
+                self.assertEqual(steer("missing", "prompt", read_only=bad)["http_status"], 400)
+        self.assertEqual(steer("missing", "prompt", read_only=True)["http_status"], 404)
+        verify = "test -f result.txt"
+        data = self.run_task("explain", "CREATE", "--verify", verify, "--scope", "result.txt",
+                             "--criteria", "Deliver result.txt", "--dont-ask")
+        self.assertEqual(data["status"], "done")
+        state = self.read("explain", "state.json")
+        self.assertTrue(state["dont_ask"])
+        response = self.cli("steer", "explain", "--read-only", "--runs-root", str(self.runs), "-",
+                            input="Explain the approach taken")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        ack = json.loads(response.stdout)
+        self.assertEqual((ack["ok"], ack["mode"]), (True, "followup"))
+        receipt = self.wait_receipt("explain")
+        self.assertEqual((receipt["status"], receipt["gate_verdict"]), ("done", "pass"))
+        self.assertEqual(receipt["verify_results"], [])
+        self.assertEqual(receipt["auto_fix_used"], 0)
+        resumed = self.seen()[-1]
+        argv = resumed["argv"]
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
+        self.assertIn("[Human Intervention]\nExplain the approach taken", resumed["prompt"])
+        self.assertIn("without modifying files", resumed["prompt"])
+        self.assertNotIn("verification commands", resumed["prompt"])
+        self.assertNotIn(verify, resumed["prompt"])
+
+    def test_task_diff_cache_redaction_symlink_and_staleness(self):
+        self.git("init", "-q")
+        (self.cwd / "base.txt").write_text("base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        folder = self.write_run("tdiff", status="done", cwd=str(self.cwd),
+                                git_status=f"M token={SECRET}", git_diff_stat="stat")
+        state = json.loads((folder / "state.json").read_text())
+        (folder / "diff.patch").write_text(f"+leaked token={SECRET}\n")
+        cached = runner.task_diff(str(folder), state)
+        self.assertEqual(cached["git_diff"], "+leaked token=[REDACTED]\n")
+        self.assertNotIn(SECRET, json.dumps(cached))
+        outside = self.tmp / "outside.patch"
+        outside.write_text("PRIVATE_PATCH_CONTENT\n")
+        (folder / "diff.patch").unlink()
+        (folder / "diff.patch").symlink_to(outside)
+        direct = runner.task_diff(str(folder), state)
+        self.assertNotIn("PRIVATE_PATCH_CONTENT", json.dumps(direct))
+        (folder / "diff.patch").unlink()
+        (self.cwd / "base.txt").write_text("changed\n")
+        saved = runner.task_diff(str(folder), state, save=True)
+        self.assertIn("base.txt", saved["git_status"])
+        persisted = (folder / "diff.patch").read_text()
+        self.assertIn("changed", persisted)
+        self.assertNotIn(SECRET, persisted)
+        (self.cwd / "base.txt").write_text("changed again\n")
+        active = runner.task_diff(str(folder), {**state, "status": "running"})
+        self.assertIn("base.txt", active["git_status"])
+        self.assertIn("changed again", active["git_diff"])
+        self.assertNotEqual(active["git_diff"], persisted)
+        terminal = runner.task_diff(str(folder), state)
+        self.assertEqual(terminal["git_diff"], persisted)  # Inactive runs serve their recorded patch.
+
+    def test_live_diff_export_cannot_overwrite_a_published_delivery(self):
+        self.git("init", "-q")
+        artifact = self.cwd / "result.txt"
+        artifact.write_text("before\n")
+        self.git("add", "result.txt")
+        self.git("commit", "-qm", "baseline")
+        self.run_task("diff-race", "CREATE", "--verify", "true")
+        folder = self.runs / "diff-race"
+        finished = self.read("diff-race", "state.json")
+        patch = folder / "diff.patch"
+        delivered = patch.read_bytes()
+        artifact.write_text("post-publication change\n")
+        # A diff command can have captured the active state just before publication.
+        stale = {**finished, "status": "running", "diff_recorded": False}
+        runner.task_diff(str(folder), stale, save=True)
+        self.assertEqual(patch.read_bytes(), delivered)
+        self.assertIn("+ready", runner.task_diff(str(folder), finished)["git_diff"])
+
+    def test_task_diff_matches_the_reviewed_receipt_through_slug_reuse(self):
+        task = "bound-diff"
+        first = self.run_task(task, "CREATE", "--verify", "true")
+
+        def bound(receipt_id):
+            reply = self.cli("task-diff", "--runs-root", str(self.runs), "--receipt-id", receipt_id, "--", task)
+            self.assertTrue(reply.stdout, reply.stderr)
+            return reply.returncode, json.loads(reply.stdout)
+
+        rc, diff = bound(first["receipt_id"])
+        self.assertEqual((rc, diff["receipt_id"]), (0, first["receipt_id"]))
+        self.assertIn("b/result.txt", diff["git_diff"])
+
+        second = self.run_task(task, "WRITE_SCOPED", "--verify", "true")
+        rc, refused = bound(first["receipt_id"])
+        self.assertEqual((rc, refused["http_status"]), (1, 409))
+        self.assertNotIn(second["receipt_id"], json.dumps(refused))
+        self.assertNotIn("git_diff", refused)
+        rc, diff = bound(second["receipt_id"])
+        self.assertEqual((rc, diff["receipt_id"]), (0, second["receipt_id"]))
+        self.assertIn("b/allowed.txt", diff["git_diff"])
+        self.assertNotIn("b/result.txt", diff["git_diff"])
+
+    def test_receipt_bound_diff_reads_all_three_artifacts_inside_publication_lock(self):
+        task = "bound-diff-publication"
+        control = sys.modules["cc_runner.control"]
+
+        def publish(marker):
+            receipt = {"receipt_id": marker * 32, "status": "done", "exit_code": 0,
+                       "session_id": "mock-session", "started_at": 100 + ord(marker)}
+            folder = self.write_run(task, **receipt, diff_recorded=True, git_diff_stat=f"stat {marker}")
+            (folder / "receipt.json").write_text(json.dumps({"task": task, **receipt}))
+            (folder / "diff.patch").write_text(f"+patch {marker}\n")
+
+        @contextmanager
+        def publish_around_read(run_dir):
+            # Model a publisher finishing while the reader acquires the lock, then a
+            # different publisher winning immediately after release. No timing sleeps.
+            with runner.run_lock(run_dir):
+                publish("b")
+                yield
+            with runner.run_lock(run_dir):
+                publish("c")
+
+        for requested in ("a", "b"):
+            with self.subTest(requested=requested):
+                publish("a")
+                args = runner.build_parser().parse_args(["task-diff", "--runs-root", str(self.runs),
+                                                        "--receipt-id", requested * 32, "--", task])
+                out = io.StringIO()
+                with patch.object(control, "run_lock", publish_around_read), redirect_stdout(out):
+                    rc = args.func(args)
+                diff = json.loads(out.getvalue())
+                if requested == "a":
+                    self.assertEqual((rc, diff["http_status"]), (1, 409))
+                    self.assertNotIn("git_diff", diff)
+                else:
+                    self.assertEqual((rc, diff["receipt_id"], diff["git_diff_stat"], diff["git_diff"]),
+                                     (0, "b" * 32, "stat b", "+patch b\n"))
+
+    def test_receipt_bound_diff_never_falls_back_to_live_or_legacy_evidence(self):
+        self.git("init", "-q")
+        artifact = self.cwd / "result.txt"
+        artifact.write_text("original\n")
+        self.git("add", "result.txt")
+        self.git("commit", "-qm", "baseline")
+        task = "bound-diff-evidence"
+        receipt = self.run_task(task, "CREATE", "--verify", "true")
+        folder = self.runs / task
+        state = self.read(task, "state.json")
+        patch_file = folder / "diff.patch"
+        self.assertIn("+ready", self.git("diff"))  # A live fallback would not be empty.
+
+        def bound(receipt_id=receipt["receipt_id"]):
+            reply = self.cli("task-diff", "--runs-root", str(self.runs), "--receipt-id", receipt_id, "--", task)
+            self.assertTrue(reply.stdout, reply.stderr)
+            return reply.returncode, json.loads(reply.stdout)
+
+        patch_file.write_text("")
+        rc, result = bound()
+        self.assertEqual((rc, result["receipt_id"], result["git_diff"]), (0, receipt["receipt_id"], ""))
+        patch_file.unlink()
+        self.assertEqual(bound()[1]["http_status"], 500)
+        patch_file.symlink_to(artifact)
+        self.assertEqual(bound()[1]["http_status"], 500)
+        patch_file.unlink()
+        patch_file.write_text("+unrecorded cache\n")
+        for fields in ({"diff_recorded": False}, {"status": "running"}, {"status": ["done"]}):
+            (folder / "state.json").write_text(json.dumps({**state, **fields}))
+            rc, refused = bound()
+            self.assertEqual((rc, refused["http_status"]), (1, 409))
+            self.assertNotIn("git_diff", refused)
+        (folder / "state.json").write_text(json.dumps(state))
+        (folder / "receipt.json").unlink()
+        self.assertEqual(bound()[1]["http_status"], 409)
+        self.assertEqual(bound("")[1]["http_status"], 400)
+
+    def test_task_diff_cli_contract_and_fail_closed(self):
+        self.git("init", "-q")
+        (self.cwd / "file.txt").write_text("one\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        (self.cwd / "file.txt").write_text("one\ntwo\n")
+        self.write_run("cli-diff", status="done", cwd=str(self.cwd))
+        result = self.cli("task-diff", "--runs-root", str(self.runs), "--", "cli-diff")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertIn("file.txt", data["git_status"])
+        self.assertIn("+two", data["git_diff"])
+        self.assertNotIn("ok", data)
+        for task, expected in (("missing", 404), ("..", 400)):
+            with self.subTest(task=task):
+                out = self.cli("task-diff", "--runs-root", str(self.runs), "--", task)
+                self.assertEqual(out.returncode, 1)
+                self.assertEqual(json.loads(out.stdout)["http_status"], expected)
+        corrupt = self.write_run("corrupt", status="done")
+        (corrupt / "state.json").write_text("{corrupt")
+        out = self.cli("task-diff", "--runs-root", str(self.runs), "--", "corrupt")
+        self.assertEqual(json.loads(out.stdout)["http_status"], 404)
+        linked = self.runs / "linked"
+        linked.symlink_to(self.runs / "cli-diff", target_is_directory=True)
+        self.assertEqual(json.loads(self.cli("task-diff", "--runs-root", str(self.runs), "--", "linked").stdout)["http_status"], 404)
+        linked.unlink()
+        guard = self.write_run("guard", status="done")
+        (guard / "diff.patch").write_text("+cached\n")
+        (guard / "diff.patch").chmod(0o000)
+        try:
+            out = self.cli("task-diff", "--runs-root", str(self.runs), "--", "guard")
+            self.assertEqual(json.loads(out.stdout)["http_status"], 500)
+        finally:
+            (guard / "diff.patch").chmod(0o600)
+        with patch.object(runner.os, "stat", side_effect=PermissionError("denied")):
+            direct = runner.task_diff(str(guard), {"status": "done", "cwd": str(self.cwd)})
+        self.assertEqual(direct["http_status"], 500)
 
     def rpc(self, *messages):
         # Use the production server unchanged, with an allowlisted runner at
@@ -1214,11 +2363,25 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
                         {"method": "notifications/initialized"}, {"method": "tools/list", "id": 2})
         self.assertEqual(info[1]["serverInfo"]["version"], "3.1.0")
         names = {tool["name"]: tool["inputSchema"] for tool in info[2]["tools"]}
-        self.assertEqual(set(names), {"cc_start", "cc_receipt", "cc_run", "cc_status", "cc_stop", "cc_diff"})
+        self.assertEqual(set(names), {"cc_start", "cc_receipt", "cc_run", "cc_status", "cc_stop", "cc_diff", "cc_rework"})
+        self.assertEqual(names["cc_diff"]["required"], ["task"])
+        self.assertEqual(names["cc_diff"]["properties"]["receipt_id"]["type"], "string")
+        self.assertEqual(names["cc_rework"]["required"], ["task", "receipt_id", "prompt"])
+        max_rounds = names["cc_rework"]["properties"]["maxRounds"]
+        self.assertEqual((max_rounds["type"], max_rounds["minimum"]), ("integer", 1))
         for schema in names.values():
             self.assertFalse({"model", "effort"} & schema.get("properties", {}).keys())
         self.assertTrue(names["cc_start"]["properties"]["autoReview"]["default"])
+        # Both start tools take skills as an array of strings, like the other contract fields.
+        for tool in ("cc_start", "cc_run"):
+            self.assertEqual(names[tool]["properties"].get("skills"), {
+                "type": "array", "items": {"type": "string"}, "description": "Skills to load with the Skill tool"})
         self.assertTrue(self.call("cc_start", prompt="CREATE")["isError"])
+        # A skills value that is not an array of strings is refused before any executor starts.
+        for bad in ("tdd", ["tdd", 42], [None]):
+            with self.subTest(skills=bad):
+                self.assertTrue(self.call("cc_run", cwd=str(self.cwd), prompt="CREATE", skills=bad)["isError"])
+        self.assertFalse(self.calls.exists())
         pending_dir = self.runs / "long-action"
         pending_dir.mkdir(parents=True)
         (pending_dir / "state.json").write_text(json.dumps({"status": "running", "last_action": "\\\"" * 4000}))
@@ -1227,8 +2390,9 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
         self.assertLessEqual(len(pending_text), 3072)
         self.git("init", "-q")
         start = time.monotonic()
-        ack = self.call("cc_start", cwd=str(self.cwd), prompt="CREATE BIG SLOW", task="mcp-async", criteria=["deliver"],
-                        verify=["test -f result.txt"], scope=["result.txt"], reviewThreshold=2, model="ignored", effort="ignored")
+        ack = self.call("cc_start", cwd=str(self.cwd), prompt="TOOL RIG CREATE BIG SLOW", task="mcp-async", criteria=["deliver"],
+                        verify=["test -f result.txt"], scope=["result.txt"], reviewThreshold=2, model="ignored", effort="ignored",
+                        skills=["superpowers:test-driven-development", "simplify"])
         self.assertLess(time.monotonic() - start, 1.0)
         self.assertEqual(json.loads(ack["content"][0]["text"])["status"], "running")
         pending = json.loads(self.call("cc_receipt", task="mcp-async")["content"][0]["text"])
@@ -1236,24 +2400,58 @@ assert.equal((await stop({task:'active', started_at: 2})).status, 'stopped');
         self.wait_receipt("mcp-async")
         receipt_text = self.call("cc_receipt", task="mcp-async")["content"][0]["text"]
         self.assertLessEqual(len(receipt_text), 3072)
-        self.assertTrue(json.loads(receipt_text)["review_summary"].startswith("CONCERNS:"))
+        receipt_body = json.loads(receipt_text)
+        self.assertTrue(receipt_body["review_summary"].startswith("CONCERNS:"))
+        self.assertEqual(receipt_body["tool_usage"]["skills"],
+                         [{"name": "superpowers:test-driven-development", "calls": 1, "errors": 0}])
+        # The field survives the detached handoff and names what the receipt reports as prescribed.
+        self.assertEqual(receipt_body["tool_usage"]["prescribed"], [
+            {"name": "superpowers:test-driven-development", "status": "loaded"}, {"name": "simplify", "status": "not_loaded"}])
         status = json.loads(self.call("cc_status", task="mcp-async")["content"][0]["text"])["runs"][0]
         self.assertEqual((status["gateVerdict"], status["flagsCount"], status["autoFixUsed"], status["verifyPassed"]), ("warn", 0, 0, True))
         self.assertEqual(status["diffLines"]["total"], 3)
+        self.assertEqual(status["toolUsage"], receipt_body["tool_usage"])
         diff = json.loads(self.call("cc_diff", task="mcp-async")["content"][0]["text"])
         self.assertIn("+ready", diff["gitDiff"])
         (self.cwd / "result.txt").unlink()
         result = self.call("cc_run", cwd=str(self.cwd), task="mcp-sync", prompt="CREATE", verify=["true"] * 35,
-                           criteria=["criterion"], scope=["result.txt"], autoReview=False)
+                           criteria=["criterion"], scope=["result.txt"], skills=["tdd"], autoReview=False)
         self.assertFalse(result["isError"])
         text = result["content"][0]["text"]
         self.assertLessEqual(len(text.encode()), 4096)
         body = json.loads(text)
         self.assertEqual((body["status"], body["gateVerdict"], body["diffLines"]["total"]), ("done", "pass", 1))
+        self.assertEqual(body["toolUsage"]["prescribed"], [{"name": "tdd", "status": "not_loaded"}])
         self.assertTrue(body["verifyResults"][0]["passed"])
         for seen in self.seen():
             self.assertNotIn("--model", seen["argv"])
             self.assertNotIn("--effort", seen["argv"])
+        # cc_rework hands the Brain's feedback to the same session and reports the round.
+        self.call("cc_run", cwd=str(self.cwd), task="mcp-rework", prompt="CREATE", verify=["true"], autoReview=False)
+        self.wait_receipt("mcp-rework")
+        reviewed = json.loads(self.call("cc_receipt", task="mcp-rework")["content"][0]["text"])
+        result = self.call("cc_rework", task="mcp-rework", receipt_id=reviewed["receipt_id"], prompt="Add the missing eviction test.")
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(json.loads(result["content"][0]["text"])["round"], 1)
+        self.wait_receipt("mcp-rework")
+        receipt = json.loads(self.call("cc_receipt", task="mcp-rework")["content"][0]["text"])
+        self.assertIs(receipt["brainReworked"], True)
+        self.assertNotEqual(receipt["receipt_id"], reviewed["receipt_id"])
+        self.assertEqual(receipt["session_id"], reviewed["session_id"])
+        self.assertEqual(receipt["brain_reworks"][0]["prompt"], "Add the missing eviction test.")
+        status = json.loads(self.call("cc_status", task="mcp-rework")["content"][0]["text"])["runs"][0]
+        self.assertEqual((status["brainReworked"], status["reworkCount"]), (True, 1))
+        calls = len(self.seen())
+        stale = self.call("cc_rework", task="mcp-rework", receipt_id=reviewed["receipt_id"], prompt="Old feedback")
+        self.assertTrue(stale["isError"])
+        self.assertEqual(json.loads(stale["content"][0]["text"])["http_status"], 409)
+        valid = {"task": "mcp-rework", "prompt": "x", "receipt_id": receipt["receipt_id"]}
+        for bad in ({"task": "mcp-rework", "prompt": "x"}, {**valid, "prompt": ""}, {**valid, "task": "mcp rework"},
+                    {**valid, "receipt_id": None}, {**valid, "receipt_id": "a" * 32 + "\n"},
+                    {**valid, "maxRounds": 0}, {**valid, "maxRounds": "3"}):
+            with self.subTest(args=bad):
+                self.assertTrue(self.call("cc_rework", **bad)["isError"])
+        self.assertEqual(len(self.seen()), calls)
         self.call("cc_start", cwd=str(self.cwd), prompt="WAIT", task="mcp-stop")
         try:
             stop = json.loads(self.call("cc_stop", task="mcp-stop")["content"][0]["text"])

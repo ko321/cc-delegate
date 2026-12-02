@@ -9,10 +9,9 @@ const SKILL_ROOT = fileURLToPath(new URL('../../skills/cc-delegate/', import.met
 const DASHBOARD_HTML = path.join(SKILL_ROOT, 'assets', 'dashboard.html');
 const RUNNER = path.join(SKILL_ROOT, 'scripts', 'claude-agent');
 const RUNS_ROOT = path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'cc-delegate', 'runs');
-const DIFF_LIMIT = 65536;
 const ACTIVE_STATUSES = new Set(['running', 'waiting_model', 'tool_running', 'retrying']);
 const RECEIPT_FIELDS = ['gate_verdict', 'flags', 'verify_results', 'auto_fix_used', 'diff_lines', 'review_summary',
-  'review_recommended', 'human_intervened', 'human_interventions'];
+  'review_recommended', 'human_intervened', 'human_interventions', 'brain_reworked', 'brain_reworks', 'tool_usage'];
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, no-cache, must-revalidate' };
 
 export function sanitizeTaskName(name) {
@@ -30,6 +29,12 @@ function isPidAlive(pid) {
   }
 }
 
+function unavailableCollaboration(view) {
+  return { ...Object.fromEntries(['task_id', 'run_id', 'session_id', 'contract_revision'].map(key => [key, view?.[key]])),
+    status: 'unknown', verification: 'stale', question: null, answer_allowed: false,
+    recovery: { reason: 'freshness_unavailable', next_actions: ['inspect_partial_diff'], automatic_replay: false },
+    delivery_evidence: { current: null, history: [], omitted_rounds: 0, brain_consumption: 'unknown', brain_acceptance: 'unknown' }, observed_execution: { coverage: 'unknown' }, team_readiness: { capability: 'unsupported', ready: false, quiescence: 'unknown', reason: 'freshness_unavailable' } };
+}
 function readJsonSafe(filePath, fallback = null) {
   try {
     return JSON.parse(readFileSync(filePath, 'utf-8'));
@@ -44,13 +49,17 @@ export function listRuns(runsRoot = RUNS_ROOT) {
   for (const name of readdirSync(runsRoot)) {
     const stateFile = path.join(runsRoot, name, 'state.json');
     if (!existsSync(stateFile)) continue;
-    const data = readJsonSafe(stateFile);
+    let data = readJsonSafe(stateFile);
     if (!data || typeof data !== 'object') continue;
+    if (existsSync(path.join(runsRoot, name, 'collaboration.json'))) {
+      const fresh = readCore(['collaboration-status', '--run-state', '--runs-root', runsRoot, '--', name]);
+      data = fresh && !fresh.error ? fresh : { ...data, status: 'unknown', gate_verdict: null, verify_results: [], flags: [], review_summary: '', collaboration: unavailableCollaboration(data.collaboration) };
+    }
     if (ACTIVE_STATUSES.has(data.status)) {
       const alive = isPidAlive(data.runner_pid) || isPidAlive(data.pid);
       if (!alive) data.status = 'unknown';
     }
-    const receipt = getReceipt(name, runsRoot);
+    const receipt = data.collaboration_run_id ? null : getReceipt(name, runsRoot);
     for (const field of RECEIPT_FIELDS) {
       // The runner mirrors full evidence in state; the receipt is byte-capped.
       if (receipt && Object.hasOwn(receipt, field) && !Object.hasOwn(data, field)) data[field] = receipt[field];
@@ -63,7 +72,15 @@ export function listRuns(runsRoot = RUNS_ROOT) {
 
 export function getReceipt(taskRaw, runsRoot = RUNS_ROOT) {
   const task = sanitizeTaskName(taskRaw);
-  const receipt = task && readJsonSafe(path.join(runsRoot, task, 'receipt.json'));
+  if (!task) return null;
+  const runDir = path.join(runsRoot, task);
+  if (existsSync(path.join(runDir, 'collaboration.json'))) {
+    const data = readCore(['collaboration-status', '--with-receipt', '--runs-root', runsRoot, '--', task]);
+    if (!data || data.error) return null;
+    const { receipt, ...collaboration } = data;
+    return { ...receipt, collaboration };
+  }
+  const receipt = readJsonSafe(path.join(runDir, 'receipt.json'));
   return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt : null;
 }
 
@@ -155,30 +172,33 @@ export function getEvents(taskRaw, since = 0, runsRoot = RUNS_ROOT) {
   return out;
 }
 
+// The core owns bounds and redaction; never relay exec stderr.
+function readCore(args) {
+  let stdout = '';
+  try {
+    stdout = execFileSync(RUNNER, args, {
+      encoding: 'utf-8', timeout: 15000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    stdout = typeof err.stdout === 'string' ? err.stdout : '';
+  }
+  try { return JSON.parse(stdout); } catch { return null; }
+}
+
 export function getDiff(taskRaw, runsRoot = RUNS_ROOT) {
   const task = sanitizeTaskName(taskRaw);
   if (!task) return { error: 'Missing task' };
-  const runDir = path.join(runsRoot, task);
-  const state = readJsonSafe(path.join(runDir, 'state.json'));
-  if (!state) return null;
-
-  let gitStatus = state.git_status || '';
-  let gitDiffStat = state.git_diff_stat || '';
-  let gitDiff = '';
-  const patchFile = path.join(runDir, 'diff.patch');
-  if (existsSync(patchFile)) {
-    gitDiff = readFileSync(patchFile, 'utf-8');
-  } else if (state.cwd && existsSync(state.cwd)) {
-    try {
-      gitStatus = execFileSync('git', ['status', '--short'], { cwd: state.cwd, encoding: 'utf-8', timeout: 4000 }).trim();
-      const diffArgs = ['diff', '--no-ext-diff', '--no-textconv', '--no-color'];
-      gitDiffStat = execFileSync('git', [...diffArgs, '--stat'], { cwd: state.cwd, encoding: 'utf-8', timeout: 4000 }).trim();
-      gitDiff = execFileSync('git', diffArgs, { cwd: state.cwd, encoding: 'utf-8', timeout: 4000, maxBuffer: DIFF_LIMIT * 2 }).slice(0, DIFF_LIMIT);
-    } catch {
-      // Not a git repo or git unavailable
-    }
+  const data = readCore(['task-diff', '--runs-root', runsRoot, '--', task]);
+  if (!data || typeof data !== 'object') return { error: 'Unable to read task diff' };
+  if (typeof data.error === 'string') {
+    if (data.http_status === 404) return null;
+    return { error: String(data.error).slice(0, 400) };
   }
-  return { git_status: gitStatus, git_diff_stat: gitDiffStat, git_diff: gitDiff };
+  return {
+    git_status: data.git_status || '',
+    git_diff_stat: data.git_diff_stat || '',
+    git_diff: data.git_diff || '',
+  };
 }
 
 export function stopRun(taskRaw, runsRoot = RUNS_ROOT, startedAt) {

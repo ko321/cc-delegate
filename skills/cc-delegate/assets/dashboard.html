@@ -248,6 +248,7 @@
           </div>
           <p id="run-feedback" class="notice" role="status"></p>
         </header>
+        <section class="gate-strip" id="collaboration-card" aria-label="协作状态" hidden></section>
         <section class="gate-strip" aria-label="验收门禁摘要">
           <span class="strip-label">验收门禁</span>
           <span id="strip-pills" class="row"></span>
@@ -305,7 +306,15 @@ const STATUSES = new Map(Object.entries({
   running: ['运行中', 'blue'], waiting_model: ['等待模型', 'blue'], tool_running: ['执行工具', 'blue'],
   retrying: ['自动续跑', 'amber'], done: ['已完成', 'green'], stalled: ['假活卡死', 'rose'],
   timeout: ['已超时', 'rose'], failed: ['执行失败', 'rose'], stopped: ['已中止', 'rose'],
-  thrashing: ['循环失败', 'rose'], unknown: ['已退出', 'muted']
+  thrashing: ['循环失败', 'rose'], unknown: ['已退出', 'muted'], waiting_input: ['等待 Brain', 'amber'],
+  interrupted: ['续接结果不明', 'rose'], conflict: ['工作区已变化', 'amber'],
+  ready_for_review: ['待 Brain 验收', 'green'], dispatching: ['准备续接', 'blue']
+}));
+const COLLAB_STATUS = new Map(Object.entries({
+  running: ['协作执行中', 'blue'], waiting_input: ['等待 Brain 回应', 'amber'],
+  dispatching: ['答复已记录，准备续接', 'blue'], ready_for_review: ['待 Brain 验收', 'green'],
+  interrupted: ['续接结果不明', 'rose'], conflict: ['工作区已变化', 'amber'],
+  failed: ['协作未完成', 'rose'], stopped: ['协作已停止', 'muted']
 }));
 const VERDICTS = new Map([['pass', 'green'], ['warn', 'amber'], ['fail', 'rose'], ['escalate', 'rose'], ['running', 'blue']]);
 const FLAG_TONES = new Map([['critical', 'rose'], ['hard', 'purple'], ['warn', 'amber']]);
@@ -331,7 +340,7 @@ function statusBadge(status) {
 }
 
 function gateBadge(run) {
-  const verdict = ACTIVE_STATUSES.has(run.status) ? 'running' : run.gate_verdict;
+  const verdict = ACTIVE_STATUSES.has(run.status) ? 'running' : (run.collaboration ? gateEvidence(run) : run).gate_verdict;
   return VERDICTS.has(verdict) ? badge(verdict.toUpperCase(), VERDICTS.get(verdict)) : badge('门禁未记录');
 }
 
@@ -404,7 +413,7 @@ function switchTask(task) {
 function renderRuns() {
   $('run-count').textContent = `${runs.length} 任务`;
   const markup = runs.map(run => `<button type="button" class="run-card" data-task="${esc(run.task)}" aria-pressed="${run.task === selected?.task}">
-    <span class="run-name mono">${esc(run.task)}</span><span class="row">${statusBadge(run.status)} ${gateBadge(run)}${run.human_intervened ? ' ' + badge('已人工介入', 'amber') : ''}</span>
+    <span class="run-name mono">${esc(run.task)}</span><span class="row">${statusBadge(run.status)} ${gateBadge(run)}${run.human_intervened ? ' ' + badge('已人工介入', 'amber') : ''}${run.brain_reworked ? ' ' + badge('Brain 打回', 'purple') : ''}</span>
   </button>`).join('') || '<p class="empty">暂无运行记录</p>';
   if (markup !== renderRuns.markup) {
     const focusedTask = document.activeElement?.dataset.task;
@@ -432,29 +441,77 @@ function relativeText(text, cwd) {
   return cwd ? String(text || '').split(cwd.replace(/\/+$/, '') + '/').join('') : String(text || '');
 }
 
+function collaborationOf(run) {
+  const current = run?.collaboration;
+  const observed = selected?.receipt?.collaboration;
+  const unsafe = view => ['stopped', 'conflict', 'interrupted', 'failed', 'unknown'].includes(view?.status)
+    || view?.verification === 'stale' || (view?.status === 'waiting_input' && view?.answer_allowed === false);
+  if (!current || unsafe(current)) return current;
+  return observed?.run_id === current.run_id && unsafe(observed) ? observed : current;
+}
+
+function gateEvidence(run) {
+  const receipt = selected?.receipt;
+  if (!run.collaboration) return { ...receipt, ...run };
+  const view = collaborationOf(run);
+  const cached = receipt?.collaboration;
+  if (cached?.run_id === view?.run_id && cached?.status === view?.status
+      && cached?.verification === view?.verification && ['ready_for_review', 'failed'].includes(view?.status)) {
+    return { ...run, ...receipt };
+  }
+  return { ...run, gate_verdict: null, verify_results: [], flags: [], review_summary: '', review_recommended: false };
+}
+
+function renderCollaboration(view) {
+  const card = $('collaboration-card');
+  card.hidden = !view;
+  const [status, tone] = COLLAB_STATUS.get(view?.status) || ['协作状态未确认', 'muted'];
+  const question = view?.status === 'waiting_input' ? view.question : null;
+  const refs = question?.evidence?.map(ref => `<li><code>${esc(ref)}</code></li>`).join('');
+  const guidance = view?.verification === 'stale' ? '证据已过期；不要按旧结果接受任务。'
+    : view?.status === 'interrupted' ? '确认是否仍有执行进程，再决定是否新建任务。不会自动重发。'
+    : view?.status === 'conflict' ? '工作区与交接时不一致。保留现有文件，不会自动续接。'
+    : view?.status === 'ready_for_review' ? '请在原对话重新读取最新证据，再决定是否接受。' : '';
+  const markup = view ? `<span class="strip-label">协作</span> ${badge(status, tone)}
+    ${question ? `<p><strong>${esc(question.text)}</strong></p>${refs ? `<ul>${refs}</ul>` : ''}
+      <p class="muted">${view.answer_allowed === false ? '暂不可答复；先检查恢复提示。' : '回到发起委托的 Antigravity 对话，让 Brain 查看待办并答复。'}</p>` : ''}
+    ${view.delivery_evidence ? `<p class="muted">原生输入：${esc(view.delivery_evidence.current?.phases?.native_input?.outcome || 'unknown')} · Brain 消费/接受：未知。管道写入不证明答复被使用。</p>` : ''}
+    ${view.recovery ? `<p class="muted">恢复原因：<code>${esc(view.recovery.reason)}</code> · ${view.recovery.next_actions?.map(action => esc(action)).join(' / ') || ''}。不会自动重发。</p>` : ''}
+    ${view.team_readiness ? `<p class="muted">Team：${esc(view.team_readiness.capability)} · ${esc(view.team_readiness.reason)} · 队伍静止：未知。</p>` : ''}
+    ${guidance ? `<p class="muted">${guidance}</p>` : ''}` : '';
+  if (markup !== renderCollaboration.markup) {
+    card.innerHTML = markup;
+    renderCollaboration.markup = markup;
+  }
+}
+
 function renderSelected(run) {
   $('no-run').hidden = Boolean(run);
   $('selected-run').hidden = !run;
+  const collaboration = collaborationOf(run);
+  renderCollaboration(collaboration);
   updateInterveneBar(run);
   if (!run) return;
   const active = ACTIVE_STATUSES.has(run.status);
   $('sel-title').textContent = run.task;
   $('sel-cwd').textContent = run.cwd || '';
-  const cmd = resumeCommand(run);
+  const cmd = collaboration ? '' : resumeCommand(run);
   $('copy-resume').innerHTML = cmd ? `复制 <code>${esc(cmd)}</code>` : '复制 claude --resume';
+  $('copy-resume').hidden = Boolean(collaboration);
   $('copy-resume').disabled = !cmd;
-  $('btn-stop').hidden = !active;
+  $('btn-stop').hidden = !active && !['waiting_input', 'conflict', 'interrupted'].includes(collaboration?.status);
   $('btn-stop').disabled = Boolean(selected.stopping || selected.stopRequested);
   const interventionBadge = run.human_intervened ? ` ${badge('已人工介入', 'amber')}` : '';
-  $('sel-badges').innerHTML = `${statusBadge(run.status)} ${gateBadge(run)} ${badge(run.mode || 'code', 'purple')}${interventionBadge}`;
+  const reworkBadge = run.brain_reworked ? ` ${badge('Brain 打回', 'purple')}` : '';
+  const status = COLLAB_STATUS.get(collaboration?.status);
+  $('sel-badges').innerHTML = `${status ? badge(...status) : statusBadge(run.status)} ${gateBadge(run)} ${badge(run.mode || 'code', 'purple')}${interventionBadge}${reworkBadge}`;
   renderStrip(run);
   renderGate(run);
 }
 
 function renderStrip(run) {
   const active = ACTIVE_STATUSES.has(run.status);
-  const receipt = selected?.receipt;
-  const data = { ...receipt, ...run };
+  const data = gateEvidence(run);
   const pills = [];
   const checks = data.verify_results || [];
   if (checks.length) {
@@ -475,31 +532,42 @@ function renderStrip(run) {
   } else if (data.review_recommended) {
     pills.push('<span class="chip chip-muted">建议人工复核</span>');
   }
+  const usage = data.tool_usage;
+  if (usage?.skills?.length) pills.push(`<span class="chip chip-muted">技能 ×${esc(usage.skills.length)}</span>`);
+  const missed = (usage?.prescribed || []).filter(item => item.status === 'not_loaded').length;
+  if (missed) pills.push(`<span class="chip chip-warn" title="${esc((usage.prescribed.filter(item => item.status === 'not_loaded')).map(item => item.name).join(' · '))}">⚠ 指定技能未加载 ${esc(missed)}</span>`);
   const html = pills.join('');
   if (html !== renderStrip.pills) { $('strip-pills').innerHTML = html; renderStrip.pills = html; }
   const lines = data.diff_lines;
   const stats = lines && lines.total ? ` · 改动 ${esc(lines.total)} 行（+${esc(lines.added)}/−${esc(lines.deleted)}）` : '';
   const action = active
     ? relativeText(run.last_action || '准备中…', run.cwd)
-    : `已结束 · ${STATUSES.get(run.status)?.[0] || esc(run.status)}`;
+    : COLLAB_STATUS.get(collaborationOf(run)?.status)?.[0] || `已结束 · ${STATUSES.get(run.status)?.[0] || run.status}`;
   $('strip-action').innerHTML = `当前活动：<strong>${esc(action)}</strong>${stats}`;
 }
 
 function updateInterveneBar(run) {
   const send = $('intervene-send');
   const active = run && ACTIVE_STATUSES.has(run.status);
-  const hasSession = Boolean(run && resumeCommand(run));
-  send.classList.toggle('interrupt', Boolean(active));
-  send.textContent = active ? '打断并纠正' : '继续追问 (--resume)';
-  send.disabled = !run || !hasSession || Boolean(selected?.intervening);
-  $('intervene-input').disabled = !run || !hasSession;
-  if (!run) $('intervene-feedback').textContent = '';
-  else if (!hasSession) $('intervene-feedback').textContent = '等待会话建立后才能插话。';
+  const collaborative = Boolean(collaborationOf(run));
+  const hasSession = Boolean(run && !collaborative && resumeCommand(run));
+  send.classList.toggle('interrupt', Boolean(active && !collaborative));
+  send.textContent = collaborative ? '请在原对话继续' : active ? '打断并纠正' : '继续追问 (--resume)';
+  send.disabled = !hasSession || Boolean(selected?.intervening);
+  $('intervene-input').disabled = !hasSession;
+  if (!run || hasSession && $('intervene-feedback').textContent === '协作任务由原对话中的 Brain 接续。') {
+    $('intervene-feedback').textContent = '';
+  } else if (collaborative) {
+    $('intervene-feedback').textContent = '协作任务由原对话中的 Brain 接续。';
+  } else if (!hasSession) {
+    $('intervene-feedback').textContent = '等待会话建立后才能插话。';
+  }
 }
 
 async function copyResume() {
   const selection = selected;
-  const cmd = resumeCommand(currentRun());
+  const run = currentRun();
+  const cmd = collaborationOf(run) ? '' : resumeCommand(run);
   if (!cmd) return;
   try {
     await navigator.clipboard.writeText(cmd);
@@ -532,7 +600,7 @@ async function sendIntervention() {
   const run = currentRun();
   const input = $('intervene-input');
   const prompt = input.value.trim();
-  if (!selection || !run || !prompt || selection.intervening) return;
+  if (!selection || !run || collaborationOf(run) || !prompt || selection.intervening) return;
   const interrupt = ACTIVE_STATUSES.has(run.status);
   selection.intervening = true;
   const send = $('intervene-send');
@@ -880,7 +948,7 @@ async function loadSubagent(details) {
 function renderGate(run) {
   const active = ACTIVE_STATUSES.has(run.status);
   const receipt = selected?.receipt;
-  const data = { ...receipt, ...run };
+  const data = gateEvidence(run);
   const checks = (data.verify_results || []).map(check => {
     const heading = `<code>${esc(check.cmd)}</code> ${badge(`退出码 ${check.exit_code} · ${check.passed ? '通过' : '失败'}`, check.passed ? 'green' : 'rose')} <span class="mono muted">${esc(check.duration_ms ?? '—')} ms</span>`;
     return check.output_tail
@@ -895,12 +963,16 @@ function renderGate(run) {
     const when = typeof item.ts === 'number' ? new Date(item.ts * 1000).toLocaleString() : '';
     return `<li>${badge(item.mode === 'interrupt' ? '打断纠正' : '继续追问', item.mode === 'interrupt' ? 'rose' : 'blue')} <span class="mono muted">${esc(when)}</span> ${esc(item.prompt)}</li>`;
   }).join('');
+  // The Brain's feedback is listed on its own: it must never read as something a human said.
+  const reworks = (data.brain_reworks || []).map(item =>
+    `<li>${badge(`第 ${esc(item.round)} 轮`, 'purple')} <span class="mono muted">${esc(typeof item.ts === 'number' ? new Date(item.ts * 1000).toLocaleString() : '')}</span> ${esc(item.prompt)}</li>`).join('');
   const files = receipt?.files_changed || [];
   const lines = data.diff_lines;
   const criteria = data.criteria || run.criteria || [];
   const summary = receipt?.claude_summary || run.final_summary;
   const markup = `<h3>验收条件</h3>${criteria.length ? `<ul>${criteria.map(item => `<li>${esc(item)}</li>`).join('')}</ul>` : '<p class="muted">本次任务未设置验收条件。</p>'}
     ${data.human_intervened ? `<h3>人工介入记录（验收优先参考）</h3><ul>${interventions}</ul>` : ''}
+    ${data.brain_reworked ? `<h3>Brain 打回记录</h3><ul>${reworks}</ul>` : ''}
     <h3>变更范围</h3>${lines ? `<p class="mono">${esc(lines.total)} 行（+${esc(lines.added)} / −${esc(lines.deleted)}）</p>` : '<p class="muted">暂无变更统计。</p>'}
     ${files.length ? `<ul class="mono">${files.map(file => `<li>${esc(file)}</li>`).join('')}</ul>` : ''}
     <h3>独立验收命令</h3>${checks || `<p class="muted">${active ? '任务执行中，验收命令尚未运行。' : '未记录独立验收命令。'}</p>`}
@@ -908,19 +980,45 @@ function renderGate(run) {
     <h3>自动修复 / Adversarial Review</h3>
     <p>自动修复：<strong>${esc(data.auto_fix_used ?? '—')}</strong> 次</p>
     <p id="review-summary">${esc(data.review_summary || (data.review_recommended ? '建议人工复核本次改动。' : '未记录对抗审查结论。'))}</p>
+    ${renderToolUsage(data.tool_usage)}
     <h3>执行结论</h3>${summary ? `<pre class="output">${esc(summary)}</pre>` : `<p class="muted">${active ? '任务执行中，等待验收回执。' : '暂无执行结论或验收回执。'}</p>`}`;
   // Do not close an expanded output tail on each unchanged poll.
   if (markup !== renderGate.markup) { $('pane-gate').innerHTML = markup; renderGate.markup = markup; }
 }
 
+/* ---------- 执行者工具使用（只含名称与计数） ---------- */
+
+function renderToolUsage(usage) {
+  if (!usage || typeof usage !== 'object') return '';
+  const tools = Object.entries(usage.tools || {}).map(([name, count]) =>
+    `<li><code>${esc(name)}</code> 调用 ${esc(count?.calls ?? 0)}${count?.errors ? ` · 出错 ${esc(count.errors)}` : ''}</li>`).join('');
+  const skills = (usage.skills || []).map(item =>
+    `<li><code>${esc(item.name)}</code> ×${esc(item.calls ?? 0)}${item.errors ? ` · 出错 ${esc(item.errors)}` : ''}</li>`).join('');
+  const subagents = (usage.subagents || []).map(item => `<li><code>${esc(item.type)}</code> ×${esc(item.calls ?? 0)}</li>`).join('');
+  const prescribed = (usage.prescribed || []).map(item =>
+    `<li><code>${esc(item.name)}</code> ${badge(item.status === 'loaded' ? '已加载' : '未加载', item.status === 'loaded' ? 'green' : 'amber')}</li>`).join('');
+  const omc = usage.omc ? `<p>OMC 指令 <code>${esc(usage.omc)}</code> ${badge(usage.omc_loaded ? '已加载' : '未加载', usage.omc_loaded ? 'green' : 'amber')}</p>` : '';
+  return `<h3>执行者工具使用</h3>${omc}
+    ${tools || skills || subagents || prescribed ? `<ul class="mono">${tools}${skills}${subagents}${prescribed}</ul>` : '<p class="muted">未记录到工具调用。</p>'}
+    ${usage.omitted ? `<p class="muted">另有 ${esc(usage.omitted)} 项因上限未列出。</p>` : ''}
+    <p class="muted">只证明技能被加载，不证明它被正确使用或提升了质量。</p>`;
+}
+
 async function loadReceipt(run) {
   const selection = selected;
-  if (ACTIVE_STATUSES.has(run.status) || selection.pendingReceipt || selection.receipt) return;
+  if (selection.pendingReceipt) return;
+  if (run.collaboration ? Date.now() - (selection.receiptCheckedAt || 0) < 4000
+                        : ACTIVE_STATUSES.has(run.status) || selection.receipt) return;
   selection.pendingReceipt = true;
+  selection.receiptCheckedAt = Date.now();
   try {
     selection.receipt = await api(taskApi('/api/receipt', selection.task, selection.startedAt));
-    if (selection === selected) { renderGate(currentRun()); renderStrip(currentRun()); renderSelected(currentRun()); }
+    if (selection === selected) renderSelected(currentRun());
   } catch (err) {
+    if (selection === selected && run.collaboration) {
+      selection.receipt = null;
+      renderSelected(currentRun());
+    }
     if (selection === selected && ![404, 409].includes(err.status)) $('poll-error').textContent = '读取验收回执失败，将重试。';
   } finally {
     selection.pendingReceipt = false;
@@ -939,6 +1037,7 @@ async function loadDiff(force = false) {
   try {
     const data = await api(taskApi('/api/diff', selection.task, selection.startedAt));
     if (selection !== selected) return;
+    if (data?.error) throw new Error(data.error);
     selection.diffKey = key;
     selection.diffFetchedAt = Date.now();
     const diff = [data.git_status, data.git_diff_stat, data.git_diff].filter(Boolean).join('\n\n');
